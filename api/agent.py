@@ -1,10 +1,16 @@
-"""LLM escalation agent for tickets the cheap steps could not route.
+"""LLM escalation agent for tickets the cheap steps could not route, built as a LangGraph state machine.
 
-The model gets the ticket, the classifier's top guesses and one tool,
-`search_similar_tickets`, and must answer with a strict JSON decision.
+    START ─► agent ─┬─► search ──► agent          (look up how similar past tickets were routed)
+                    ├─► decide ─┬─► END           (valid decision)
+                    │           └─► agent         (invalid team: tell the model why, let it retry)
+                    └─► agent                     (model called a tool that doesn't exist: nudge it)
 
-It talks to any OpenAI-compatible chat API through the `openai` SDK. By default that is
-Groq's free tier (OpenAI's open-weight GPT-OSS 120B). Configuration, read at call time:
+The model gets the ticket, the classifier's top guesses and two tools: `search_similar_tickets` and
+`submit_decision`. Guardrails: the answer must name one of the real queues (otherwise the model is told
+and gets another turn), the number of turns is capped, and on the last turn it is forced to submit.
+
+It talks to any OpenAI-compatible chat API through LangChain's ChatOpenAI. By default that is Groq's
+free tier (OpenAI's open-weight GPT-OSS 120B). Configuration, read at call time:
 
     GROQ_API_KEY   key from https://console.groq.com/keys (enables the agent)
     LLM_MODEL      default "openai/gpt-oss-120b"
@@ -16,8 +22,14 @@ Without either, tickets stay escalated to a human.
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
+from typing import Annotated, TypedDict
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_MODEL = "openai/gpt-oss-120b"
@@ -26,6 +38,9 @@ SYSTEM = """You are the dispatcher for an IT service desk. Route each ticket to 
 Valid queues: {queues}.
 The classifier's guesses are often wrong on these tickets. Call the search_similar_tickets tool at least once to see how comparable past tickets were routed, then decide.
 When you have decided, call the submit_decision tool with your answer. Use only the two tools provided."""
+
+NUDGE = ("Only the tools search_similar_tickets and submit_decision exist. "
+         "Call submit_decision with your answer.")
 
 SEARCH_TOOL = {
     "type": "function",
@@ -54,9 +69,9 @@ SUBMIT_TOOL = {
     },
 }
 TOOLS = [SEARCH_TOOL, SUBMIT_TOOL]
-FORCE_SUBMIT = {"type": "function", "function": {"name": "submit_decision"}}
 
 
+# --- configuration -----------------------------------------------------------
 def model_name() -> str:
     return os.getenv("LLM_MODEL") or DEFAULT_MODEL
 
@@ -70,12 +85,16 @@ def enabled() -> bool:
     return bool(os.getenv("GROQ_API_KEY")) or base_url() != GROQ_BASE_URL
 
 
-def make_client():
-    from openai import OpenAI
-    # Local servers such as Ollama ignore the key, but the SDK insists on one being present.
-    return OpenAI(base_url=base_url(), api_key=os.getenv("GROQ_API_KEY") or "not-needed", timeout=30, max_retries=1)
+def make_llm():
+    """LangChain chat model for any OpenAI-compatible server (Groq by default)."""
+    from langchain_openai import ChatOpenAI
+    extra = {"extra_body": {"reasoning_effort": "low"}} if "gpt-oss" in model_name() else {}
+    # Local servers such as Ollama ignore the key, but the client insists on one being present.
+    return ChatOpenAI(model=model_name(), base_url=base_url(), api_key=os.getenv("GROQ_API_KEY") or "not-needed",
+                      temperature=0, max_tokens=2000, timeout=30, max_retries=1, **extra)
 
 
+# --- parsing and guardrails --------------------------------------------------
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S | re.I)
 
 
@@ -107,69 +126,111 @@ def _canonical_queue(value, queues: list[str]) -> str:
     raise ValueError(f"LLM returned invalid queue: {value!r}")
 
 
-def _finish(decision: dict, queues: list[str], trace: list[dict]) -> dict:
-    decision["queue"] = _canonical_queue(decision.get("queue"), queues)
-    if isinstance(decision.get("priority"), str):
-        decision["priority"] = decision["priority"].strip().lower()
-    decision["trace"] = trace
-    decision["tool_calls"] = len(trace)
-    return decision
+def _content_text(content) -> str:
+    """Message content may be a string or a list of content blocks."""
+    if isinstance(content, str):
+        return content
+    return "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content or [])
+
+
+# --- the graph ---------------------------------------------------------------
+class AgentState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    trace: Annotated[list[dict], operator.add]   # every search the agent ran
+    turns: int                                   # model calls so far
+    decision: dict | None
+
+
+def build_graph(llm, queues: list[str], search_fn, max_turns: int = 4):
+    """Compile the agent graph. `llm` is any LangChain chat model that supports bind_tools."""
+
+    def agent_node(state: AgentState) -> dict:
+        turns = state["turns"]
+        last = turns >= max_turns - 1
+        bound = llm.bind_tools(TOOLS, tool_choice="submit_decision" if last else "auto")
+        try:
+            msg = bound.invoke(state["messages"])
+        except Exception as exc:
+            # The model called a tool that doesn't exist and the API rejected it: nudge and retry.
+            if "tool call validation failed" in str(exc).lower() and not last:
+                return {"messages": [HumanMessage(NUDGE)], "turns": turns + 1}
+            raise
+        return {"messages": [msg], "turns": turns + 1}
+
+    def route_after_agent(state: AgentState) -> str:
+        msg = state["messages"][-1]
+        if not isinstance(msg, AIMessage):
+            return "agent"                                   # a nudge was added: ask again
+        names = {tc["name"] for tc in msg.tool_calls} | {tc.get("name") for tc in msg.invalid_tool_calls}
+        if "submit_decision" in names or not msg.tool_calls or state["turns"] >= max_turns:
+            return "decide"
+        return "search"
+
+    def search_node(state: AgentState) -> dict:
+        msg: AIMessage = state["messages"][-1]
+        replies, trace = [], []
+        for tc in msg.tool_calls:
+            if tc["name"] == "search_similar_tickets":
+                query = str((tc.get("args") or {}).get("query") or state["messages"][1].content)
+                hits = search_fn(query, 4)
+                slim = [{"queue": h["queue"], "similarity": h["similarity"], "text": h["text"][:200]} for h in hits]
+                trace.append({"tool": "search_similar_tickets", "query": query[:120], "queues": [h["queue"] for h in slim]})
+                content = json.dumps(slim)
+            else:
+                content = json.dumps({"error": f"unknown tool {tc['name']}; use submit_decision to answer"})
+            replies.append(ToolMessage(content=content, tool_call_id=tc["id"]))
+        return {"messages": replies, "trace": trace}
+
+    def decide_node(state: AgentState) -> dict:
+        msg: AIMessage = state["messages"][-1]
+        submit = next((tc for tc in msg.tool_calls if tc["name"] == "submit_decision"), None)
+        try:
+            if submit is not None:
+                decision = dict(submit.get("args") or {})
+            else:
+                broken = next((tc for tc in msg.invalid_tool_calls if tc.get("name") == "submit_decision"), None)
+                decision = parse_decision(broken["args"] if broken else _content_text(msg.content))
+            decision["queue"] = _canonical_queue(decision.get("queue"), queues)
+        except ValueError as exc:
+            if state["turns"] >= max_turns:
+                raise
+            # Self-correction: tell the model what was wrong and let it try again.
+            feedback = f"Rejected: {exc}. Choose exactly one of: {', '.join(queues)}. Call submit_decision again."
+            replies = [ToolMessage(content=feedback if tc is submit else "Not run.", tool_call_id=tc["id"])
+                       for tc in msg.tool_calls] or [HumanMessage(feedback)]
+            return {"messages": replies, "decision": None}
+        if isinstance(decision.get("priority"), str):
+            decision["priority"] = decision["priority"].strip().lower()
+        return {"decision": decision}
+
+    def route_after_decide(state: AgentState) -> str:
+        return END if state["decision"] is not None else "agent"
+
+    graph = StateGraph(AgentState)
+    graph.add_node("agent", agent_node)
+    graph.add_node("search", search_node)
+    graph.add_node("decide", decide_node)
+    graph.add_edge(START, "agent")
+    graph.add_conditional_edges("agent", route_after_agent, ["agent", "search", "decide"])
+    graph.add_edge("search", "agent")
+    graph.add_conditional_edges("decide", route_after_decide, ["agent", END])
+    return graph.compile()
 
 
 def run_agent(text: str, candidates: list[dict], queues: list[str], search_fn, client=None, max_turns: int = 4) -> dict:
-    if client is None:
-        client = make_client()
-    messages: list[dict] = [
-        {"role": "system", "content": SYSTEM.format(queues=", ".join(queues))},
-        {"role": "user", "content": f"Ticket:\n{text}\n\nClassifier's top guesses: {json.dumps(candidates)}"},
-    ]
-    trace: list[dict] = []
-    for turn in range(max_turns):
-        last = turn == max_turns - 1
-        extra = {}
-        if "gpt-oss" in model_name():
-            # Reasoning model: its thinking counts against max_tokens, so keep it short.
-            extra["extra_body"] = {"reasoning_effort": "low"}
-        try:
-            resp = client.chat.completions.create(
-                model=model_name(), messages=messages, tools=TOOLS, temperature=0, max_tokens=2000,
-                tool_choice=FORCE_SUBMIT if last else "auto",  # last turn: must submit an answer
-                **extra,
-            )
-        except Exception as exc:
-            # The model called a tool that doesn't exist and the API rejected it. Nudge it and retry.
-            if "tool call validation failed" in str(exc).lower() and not last:
-                messages.append({"role": "user", "content": "Only the tools search_similar_tickets and "
-                                 "submit_decision exist. Call submit_decision with your answer."})
-                continue
-            raise
-        msg = resp.choices[0].message
-        tool_calls = getattr(msg, "tool_calls", None) or []
-
-        submit = next((tc for tc in tool_calls if tc.function.name == "submit_decision"), None)
-        if submit is not None:
-            return _finish(parse_decision(submit.function.arguments or ""), queues, trace)
-
-        if tool_calls and not last:
-            messages.append({"role": "assistant", "content": msg.content or "", "tool_calls": [
-                {"id": tc.id, "type": "function",
-                 "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}}
-                for tc in tool_calls]})
-            for tc in tool_calls:
-                if tc.function.name != "search_similar_tickets":
-                    content = json.dumps({"error": f"unknown tool {tc.function.name}; use submit_decision to answer"})
-                else:
-                    try:
-                        args = json.loads(tc.function.arguments or "{}")
-                    except json.JSONDecodeError:
-                        args = {}
-                    query = str((args.get("query") if isinstance(args, dict) else None) or text)
-                    hits = search_fn(query, 4)
-                    slim = [{"queue": h["queue"], "similarity": h["similarity"], "text": h["text"][:200]} for h in hits]
-                    trace.append({"tool": "search_similar_tickets", "query": query[:120], "queues": [h["queue"] for h in slim]})
-                    content = json.dumps(slim)
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
-            continue
-        # Fallback: some models (e.g. small local ones) just write the JSON as text.
-        return _finish(parse_decision(msg.content or ""), queues, trace)
-    raise RuntimeError("agent did not finish within max_turns")
+    """Route one ticket. `client` is a LangChain chat model (tests pass a fake); default is make_llm()."""
+    llm = client if client is not None else make_llm()
+    graph = build_graph(llm, queues, search_fn, max_turns)
+    state = graph.invoke(
+        {"messages": [SystemMessage(SYSTEM.format(queues=", ".join(queues))),
+                      HumanMessage(f"Ticket:\n{text}\n\nClassifier's top guesses: {json.dumps(candidates)}")],
+         "trace": [], "turns": 0, "decision": None},
+        {"recursion_limit": 4 * max_turns + 5},
+    )
+    decision = state.get("decision")
+    if decision is None:
+        raise RuntimeError("agent did not finish within max_turns")
+    decision["trace"] = state["trace"]
+    decision["tool_calls"] = len(state["trace"])
+    decision["steps"] = state["turns"]
+    return decision

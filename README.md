@@ -10,9 +10,10 @@ Fast machine learning handles the easy tickets. An AI assistant helps only with 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-1C3C3C?logo=langchain&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-47%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-49%20passing-2ea44f)
 
 [**Deploy your own**](#deploy) · [How it works](#how-it-works) · [Results](#results) · [Run it locally](#run-it-locally)
 
@@ -59,7 +60,26 @@ flowchart LR
 1. **Clean up.** Strips HTML and template junk, and masks personal details.
 2. **Seen before?** Compares the ticket with 9,500+ past tickets (TF-IDF + cosine similarity). Close match → reuse its team.
 3. **Model.** A TF-IDF + logistic regression classifier predicts team, type and priority, and shows the words that drove the decision.
-4. **Needs review.** Anything uncertain waits for a person. The AI assistant (open-weight **GPT-OSS 120B** on Groq's free API) can be asked for a suggestion. It uses tool calling to search similar tickets, and it must answer with one of the 10 real teams or the answer is rejected.
+4. **Needs review.** Anything uncertain waits for a person, who can ask the AI assistant for a suggestion. The assistant is a **LangGraph agent** running open-weight **GPT-OSS 120B** on Groq's free API (see below).
+
+### The AI agent (LangGraph)
+
+```mermaid
+flowchart LR
+    S([start]) --> A[agent<br>LLM with 2 tools]
+    A -- "search_similar_tickets" --> T[search<br>past tickets]
+    T --> A
+    A -- "submit_decision" --> D{decide<br>valid team?}
+    D -- yes --> E([end])
+    D -- "no: tell the model why" --> A
+    A -- "invented a tool:<br>nudge" --> A
+```
+
+- **State machine, not a prompt chain.** A `StateGraph` with three nodes (`agent`, `search`, `decide`) and conditional edges. The state carries the message history, every search the agent ran and the turn count.
+- **Two tools.** `search_similar_tickets` looks up how comparable past tickets were routed. `submit_decision` returns the team, priority, reason and draft reply as structured arguments.
+- **Self-correction.** If the model names a team that doesn't exist, the `decide` node rejects it, sends the reason back as a tool result and lets the model try again.
+- **Bounded.** At most 4 model calls. On the last one the model is forced to call `submit_decision`, so it always ends with an answer or a clean failure.
+- **Every step is recorded.** Each search the agent ran is stored on the ticket and shown in the UI under "Why this answer".
 
 <div align="center">
 <img src="docs/screenshots/about.png" alt="About page with the four steps and accuracy numbers" width="85%">
@@ -93,9 +113,10 @@ Ticket type is predicted correctly **78.9%** of the time (baseline 38.7%).
 ## Engineering highlights
 
 - **Caught a data leak most projects miss.** 37% of tickets in the dataset are reworded copies of another ticket. With a normal random split, a ticket's twin sits in the training set and inflates accuracy from 41% to 54%. I grouped near-duplicates (cosine ≥ 0.7, connected components) and used `StratifiedGroupKFold`, so the reported numbers reflect truly new issues.
-- **Guardrails on the LLM.** Strict tool-calling with a `submit_decision` tool, a capped number of steps, answers validated against the real team list, per-visitor rate limiting, and the API key kept on the server. If the AI fails, nothing else breaks.
-- **Model-agnostic AI layer.** Works with any OpenAI-compatible API: Groq by default, or fully offline with Ollama by changing one setting.
-- **Quality gate in CI.** GitHub Actions retrains the model on every push, fails the build if auto-routed accuracy drops below 75% or the model stops beating keyword rules, runs the 47 tests and builds the Docker image.
+- **Agentic workflow with LangGraph.** The assistant is a stateful graph with tool calling, conditional routing, a self-correction loop for invalid answers and recovery when the model invents a tool that doesn't exist (a real quirk of GPT-OSS on Groq that I hit in testing).
+- **Guardrails on the LLM.** Structured output through a `submit_decision` tool, answers validated against the real team list, a capped number of steps, per-visitor rate limiting, and the API key kept on the server. If the AI fails, nothing else breaks.
+- **Model-agnostic AI layer.** Built on LangChain's `ChatOpenAI`, so it works with any OpenAI-compatible API: Groq by default, or fully offline with Ollama by changing one setting.
+- **Quality gate in CI.** GitHub Actions retrains the model on every push, fails the build if auto-routed accuracy drops below 75% or the model stops beating keyword rules, runs the 49 tests and builds the Docker image.
 - **Reply cleanup.** Past answers are full of placeholders like `Dear [Your Name]` and `<tel_num>`. A cleaner rewrites them into natural sentences. It was checked against all 9,536 past replies.
 
 ## Run it locally
@@ -159,7 +180,7 @@ The model is trained during the build, so the image is self-contained.
 <summary><b>Run the tests</b></summary>
 
 ```bash
-pytest -q        # 47 tests: cleaning, routing, inbox API, AI loop with a fake client, reply cleanup
+pytest -q        # 49 tests: cleaning, routing, inbox API, the LangGraph agent with a fake model, reply cleanup
 ```
 </details>
 
@@ -205,9 +226,9 @@ Interactive docs are served at **`/docs`**.
 
 ```
 triage/   data cleaning + PII masking, model, routing rules, similar-ticket search, training
-api/      FastAPI app, ticket storage (SQLite), AI assistant loop, reply cleanup
+api/      FastAPI app, ticket storage (SQLite), LangGraph AI agent, reply cleanup
 web/      the inbox UI: plain HTML, CSS and JavaScript, no framework
-tests/    47 pytest tests
+tests/    49 pytest tests
 ```
 
 ## Data

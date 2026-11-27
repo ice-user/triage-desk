@@ -117,24 +117,40 @@ def test_agent_endpoint_and_rate_limit(client, monkeypatch):
 
 
 # --- LLM agent (mocked: no API key needed) -----------------------------------
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+
+def _call(name, args, id="s1"):
+    return {"name": name, "args": args, "id": id, "type": "tool_call"}
+
+
 def _reply(content=None, tool_calls=None):
-    msg = SimpleNamespace(content=content, tool_calls=tool_calls)
-    return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+    return AIMessage(content=content or "", tool_calls=tool_calls or [])
 
 
 class FakeClient:
-    """OpenAI-style client: plays one tool call, then a final answer (JSON dict or raw string)."""
+    """Stands in for a LangChain chat model: plays one search call, then a final answer.
+
+    `final` as a dict or string is sent back as plain message text (the JSON fallback path).
+    Subclasses override _create(**request) to script other behaviour.
+    """
     def __init__(self, final):
         self.calls, self.final, self.requests = 0, final, []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def bind_tools(self, tools, tool_choice=None, **kw):
+        parent = self
+
+        class Bound:
+            def invoke(self, messages, *a, **k):
+                parent.calls += 1
+                req = {"tools": tools, "tool_choice": tool_choice, "messages": list(messages)}
+                parent.requests.append(req)
+                return parent._create(**req)
+        return Bound()
 
     def _create(self, **kw):
-        self.calls += 1
-        self.requests.append(kw)
         if self.calls == 1:
-            call = SimpleNamespace(id="t1", type="function",
-                                   function=SimpleNamespace(name="search_similar_tickets", arguments='{"query": "vpn"}'))
-            return _reply(tool_calls=[call])
+            return _reply(tool_calls=[_call("search_similar_tickets", {"query": "vpn"}, "t1")])
         final = self.final if isinstance(self.final, str) else json.dumps(self.final)
         return _reply(content=final)
 
@@ -143,15 +159,36 @@ GOOD = {"queue": "IT Support", "priority": "high", "reason": "r", "draft_reply":
 SEARCH = lambda q, k: [{"queue": "IT Support", "similarity": 0.8, "text": "vpn issue"}]
 
 
+def test_agent_graph_structure():
+    from api.agent import build_graph
+    g = build_graph(FakeClient(GOOD), ["IT Support"], SEARCH).get_graph()
+    assert {"agent", "search", "decide"} <= set(g.nodes)
+
+
 def test_agent_uses_tool_and_validates_queue():
     from api.agent import run_agent
     fake = FakeClient(GOOD)
     out = run_agent("VPN drops", [], ["IT Support", "Billing and Payments"], SEARCH, client=fake)
-    assert out["queue"] == "IT Support" and out["tool_calls"] == 1
+    assert out["queue"] == "IT Support" and out["tool_calls"] == 1 and out["steps"] == 2
     assert out["trace"][0]["queues"] == ["IT Support"] and out["trace"][0]["query"] == "vpn"
     # the tool result went back to the model, tied to the right call id
     tool_msg = fake.requests[1]["messages"][-1]
-    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "t1" and "IT Support" in tool_msg["content"]
+    assert isinstance(tool_msg, ToolMessage) and tool_msg.tool_call_id == "t1" and "IT Support" in tool_msg.content
+    assert {t["function"]["name"] for t in fake.requests[0]["tools"]} == {"search_similar_tickets", "submit_decision"}
+
+
+def test_agent_answers_via_submit_tool():
+    from api.agent import run_agent
+
+    class Submitter(FakeClient):
+        def _create(self, **kw):
+            if self.calls == 1:
+                return _reply(tool_calls=[_call("search_similar_tickets", {"query": "vpn"}, "t1")])
+            return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": "it support"})])
+
+    fake = Submitter(GOOD)
+    out = run_agent("VPN drops", [], ["IT Support"], SEARCH, client=fake)
+    assert out["queue"] == "IT Support" and out["tool_calls"] == 1 and fake.calls == 2
 
 
 @pytest.mark.parametrize("final", [
@@ -165,11 +202,31 @@ def test_agent_parses_messy_json(final):
     assert out["queue"] == "IT Support" and out["priority"] == "high"
 
 
-def test_agent_rejects_invented_queue():
+def test_agent_self_corrects_invalid_queue():
+    """An invented team is rejected, the model is told why, and its second answer is accepted."""
     from api.agent import run_agent
+
+    class Corrector(FakeClient):
+        def _create(self, **kw):
+            if self.calls == 1:
+                return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": "Network Team"}, "s1")])
+            return _reply(tool_calls=[_call("submit_decision", GOOD, "s2")])
+
+    fake = Corrector(GOOD)
+    out = run_agent("VPN drops", [], ["IT Support", "Billing and Payments"], SEARCH, client=fake)
+    assert out["queue"] == "IT Support" and fake.calls == 2
+    feedback = fake.requests[1]["messages"][-1]
+    assert isinstance(feedback, ToolMessage) and feedback.tool_call_id == "s1"
+    assert "Rejected" in feedback.content and "Billing and Payments" in feedback.content
+
+
+def test_agent_rejects_invented_queue():
+    """If the model keeps inventing teams, the answer is rejected once its turns run out."""
+    from api.agent import run_agent
+    fake = FakeClient({"queue": "Made Up Team", "priority": "low", "reason": "r", "draft_reply": "d"})
     with pytest.raises(ValueError):
-        run_agent("x", [], ["IT Support"], lambda q, k: [],
-                  client=FakeClient({"queue": "Made Up Team", "priority": "low", "reason": "r", "draft_reply": "d"}))
+        run_agent("x", [], ["IT Support"], lambda q, k: [], client=fake)
+    assert fake.calls == 4  # bounded: max_turns
 
 
 def test_agent_rejects_reply_without_json():
@@ -182,39 +239,15 @@ def test_agent_loop_is_bounded():
     from api.agent import run_agent
 
     class Looper(FakeClient):
-        def _create(self, **kw):  # keeps asking for tools until tools are switched off
-            self.calls += 1
-            self.requests.append(kw)
-            if kw.get("tool_choice") != "auto":  # forced submit on the last turn
+        def _create(self, **kw):  # keeps asking for tools until it is forced to submit
+            if kw.get("tool_choice") != "auto":
                 return _reply(content=json.dumps(GOOD))
-            call = SimpleNamespace(id=f"t{self.calls}", type="function",
-                                   function=SimpleNamespace(name="search_similar_tickets", arguments="{}"))
-            return _reply(tool_calls=[call])
+            return _reply(tool_calls=[_call("search_similar_tickets", {}, f"t{self.calls}")])
 
     fake = Looper(GOOD)
     out = run_agent("vpn", [], ["IT Support"], SEARCH, client=fake, max_turns=3)
     assert fake.calls == 3 and out["tool_calls"] == 2 and out["queue"] == "IT Support"
-
-
-def _call(name, args, id="s1"):
-    return SimpleNamespace(id=id, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
-
-
-def test_agent_answers_via_submit_tool():
-    from api.agent import run_agent
-
-    class Submitter(FakeClient):
-        def _create(self, **kw):
-            self.calls += 1
-            self.requests.append(kw)
-            if self.calls == 1:
-                return _reply(tool_calls=[_call("search_similar_tickets", {"query": "vpn"}, "t1")])
-            return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": "it support"})])
-
-    fake = Submitter(GOOD)
-    out = run_agent("VPN drops", [], ["IT Support"], SEARCH, client=fake)
-    assert out["queue"] == "IT Support" and out["tool_calls"] == 1 and fake.calls == 2
-    assert {t["function"]["name"] for t in fake.requests[0]["tools"]} == {"search_similar_tickets", "submit_decision"}
+    assert fake.requests[-1]["tool_choice"] == "submit_decision"
 
 
 def test_agent_recovers_from_invented_tool():
@@ -222,8 +255,6 @@ def test_agent_recovers_from_invented_tool():
 
     class Inventor(FakeClient):
         def _create(self, **kw):
-            self.calls += 1
-            self.requests.append(kw)
             if self.calls == 1:  # what Groq returns when gpt-oss calls a tool named "json"
                 raise RuntimeError("Error code: 400 - Tool call validation failed: attempted to call tool 'json'")
             return _reply(tool_calls=[_call("submit_decision", GOOD)])
@@ -231,4 +262,5 @@ def test_agent_recovers_from_invented_tool():
     fake = Inventor(GOOD)
     out = run_agent("VPN drops", [], ["IT Support"], SEARCH, client=fake)
     assert out["queue"] == "IT Support" and fake.calls == 2
-    assert "submit_decision" in fake.requests[1]["messages"][-1]["content"]
+    nudge = fake.requests[1]["messages"][-1]
+    assert isinstance(nudge, HumanMessage) and "submit_decision" in nudge.content
