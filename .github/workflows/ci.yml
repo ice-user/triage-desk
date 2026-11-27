@@ -4,8 +4,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12", cache: pip }
       - run: pip install -r requirements.txt
       - name: Train and evaluate
@@ -21,4 +21,4 @@ jobs:
           print("quality gate passed:", p["auto_routed_share"], p["auto_routed_accuracy"])
           EOF
       - run: pytest -q
-      - run: docker build -t servicedesk-agent .
+      - run: docker build -t triage-desk .
