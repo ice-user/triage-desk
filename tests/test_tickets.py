@@ -178,7 +178,7 @@ def test_ai_off_returns_503(client, monkeypatch):
 
 
 def test_ai_success_with_fake_client(client, monkeypatch):
-    """Runs the real agent loop and guardrails with a fake OpenAI-style client."""
+    """Runs the real agent team and guardrails with a fake chat model."""
     import api.main as m
     from api import agent
     from test_triage import FakeClient
@@ -195,7 +195,7 @@ def test_ai_success_with_fake_client(client, monkeypatch):
     u = r.json()
     assert u["team"] == target and u["team_source"] == "ai" and u["priority"] == "high"
     assert u["status"] == "needs_review"  # a person still has to accept
-    assert u["ai"]["queue"] == target and u["ai"]["tool_calls"] == 1 and "latency_ms" in u["ai"]
+    assert u["ai"]["queue"] == target and u["ai"]["tool_calls"] == 2 and u["ai"]["review"]["approved"] and "latency_ms" in u["ai"]
     assert "<" not in u["reply"] and "[" not in u["reply"] and u["reply"] == u["ai"]["draft_reply"]
     assert u["history"][-1]["detail"] == f"AI suggested {target}: Laptop VPN client issue."
     accepted = client.patch(f"/api/tickets/{t['id']}", json={"status": "routed"}).json()

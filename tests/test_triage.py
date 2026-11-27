@@ -116,7 +116,7 @@ def test_agent_endpoint_and_rate_limit(client, monkeypatch):
     assert client.post("/api/agent", json={"text": "VPN drops every ten minutes"}).status_code == 429
 
 
-# --- LLM agent (mocked: no API key needed) -----------------------------------
+# --- LLM agent team (mocked: no API key needed) ------------------------------
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 
@@ -128,67 +128,93 @@ def _reply(content=None, tool_calls=None):
     return AIMessage(content=content or "", tool_calls=tool_calls or [])
 
 
-class FakeClient:
-    """Stands in for a LangChain chat model: plays one search call, then a final answer.
+REPLY_TEXT = "Thanks for reaching out. Our team is looking into your VPN issue and will update you shortly."
 
-    `final` as a dict or string is sent back as plain message text (the JSON fallback path).
-    Subclasses override _create(**request) to script other behaviour.
+
+class FakeClient:
+    """Stands in for a LangChain chat model shared by the three agents.
+
+    It tells the agents apart by the tools they are offered and counts calls per agent.
+    Defaults: the dispatcher searches once, then answers with `final` as plain text (the JSON
+    fallback path); the writer looks up past replies once, then submits; the reviewer approves.
+    Subclasses override dispatcher(req, n) / writer(req, n) / reviewer(req, n).
     """
+    ROLES = {"submit_decision": "dispatcher", "submit_reply": "writer", "submit_review": "reviewer"}
+
     def __init__(self, final):
-        self.calls, self.final, self.requests = 0, final, []
+        self.final, self.calls, self.requests = final, 0, []
+        self.by_role = {"dispatcher": [], "writer": [], "reviewer": []}
 
     def bind_tools(self, tools, tool_choice=None, **kw):
         parent = self
+        names = {t["function"]["name"] for t in tools}
+        role = next(r for n, r in self.ROLES.items() if n in names)
 
         class Bound:
             def invoke(self, messages, *a, **k):
                 parent.calls += 1
-                req = {"tools": tools, "tool_choice": tool_choice, "messages": list(messages)}
+                req = {"role": role, "tools": tools, "tool_choice": tool_choice, "messages": list(messages)}
                 parent.requests.append(req)
-                return parent._create(**req)
+                parent.by_role[role].append(req)
+                return getattr(parent, role)(req, len(parent.by_role[role]))
         return Bound()
 
-    def _create(self, **kw):
-        if self.calls == 1:
+    def dispatcher(self, req, n):
+        if n == 1:
             return _reply(tool_calls=[_call("search_similar_tickets", {"query": "vpn"}, "t1")])
-        final = self.final if isinstance(self.final, str) else json.dumps(self.final)
-        return _reply(content=final)
+        return _reply(content=self.final if isinstance(self.final, str) else json.dumps(self.final))
+
+    def writer(self, req, n):
+        if n == 1:
+            return _reply(tool_calls=[_call("find_past_replies", {"query": "vpn"}, "w1")])
+        text = self.final.get("draft_reply") if isinstance(self.final, dict) else None
+        return _reply(tool_calls=[_call("submit_reply", {"draft_reply": text or REPLY_TEXT}, f"w{n}")])
+
+    def reviewer(self, req, n):
+        return _reply(tool_calls=[_call("submit_review", {"approved": True, "issue": "none", "feedback": "Looks right."}, f"r{n}")])
 
 
-GOOD = {"queue": "IT Support", "priority": "high", "reason": "r", "draft_reply": "d"}
-SEARCH = lambda q, k: [{"queue": "IT Support", "similarity": 0.8, "text": "vpn issue"}]
+GOOD = {"queue": "IT Support", "priority": "high", "reason": "r", "draft_reply": REPLY_TEXT}
+QUEUES = ["IT Support", "Billing and Payments"]
 
 
-def test_agent_graph_structure():
-    from api.agent import build_graph
-    g = build_graph(FakeClient(GOOD), ["IT Support"], SEARCH).get_graph()
-    assert {"agent", "search", "decide"} <= set(g.nodes)
+def SEARCH(q, k):
+    return [{"queue": "Billing and Payments", "similarity": 0.9, "text": "invoice", "answer": "Billing answer about invoices."},
+            {"queue": "IT Support", "similarity": 0.8, "text": "vpn issue", "answer": "Dear <name>, please reinstall the VPN client."}][:k]
 
 
-def test_agent_uses_tool_and_validates_queue():
+def test_team_graph_structure():
+    from api.agent import build_team_graph
+    g = build_team_graph(FakeClient(GOOD), "vpn", [], QUEUES, SEARCH).get_graph()
+    assert {"supervisor", "dispatcher", "writer", "reviewer"} <= set(g.nodes)
+
+
+def test_team_happy_path():
     from api.agent import run_agent
     fake = FakeClient(GOOD)
-    out = run_agent("VPN drops", [], ["IT Support", "Billing and Payments"], SEARCH, client=fake)
-    assert out["queue"] == "IT Support" and out["tool_calls"] == 1 and out["steps"] == 2
-    assert out["trace"][0]["queues"] == ["IT Support"] and out["trace"][0]["query"] == "vpn"
-    # the tool result went back to the model, tied to the right call id
-    tool_msg = fake.requests[1]["messages"][-1]
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    assert out["queue"] == "IT Support" and out["priority"] == "high" and out["draft_reply"] == REPLY_TEXT
+    assert out["review"] == {"approved": True, "issue": "none", "feedback": "Looks right."} and out["revisions"] == 0
+    assert out["llm_calls"] == 5 and out["tool_calls"] == 2  # dispatcher 2 + writer 2 + reviewer 1
+    assert [e["agent"] for e in out["trace"]] == ["dispatcher", "writer"]
+    assert [e["agent"] for e in out["agents"]] == ["supervisor", "dispatcher", "supervisor", "writer", "supervisor", "reviewer"]
+    assert {t["function"]["name"] for t in fake.by_role["dispatcher"][0]["tools"]} == {"search_similar_tickets", "submit_decision"}
+    # the dispatcher's search result went back to it, tied to the right call id
+    tool_msg = fake.by_role["dispatcher"][1]["messages"][-1]
     assert isinstance(tool_msg, ToolMessage) and tool_msg.tool_call_id == "t1" and "IT Support" in tool_msg.content
-    assert {t["function"]["name"] for t in fake.requests[0]["tools"]} == {"search_similar_tickets", "submit_decision"}
 
 
-def test_agent_answers_via_submit_tool():
+def test_writer_sees_only_the_teams_past_replies():
     from api.agent import run_agent
-
-    class Submitter(FakeClient):
-        def _create(self, **kw):
-            if self.calls == 1:
-                return _reply(tool_calls=[_call("search_similar_tickets", {"query": "vpn"}, "t1")])
-            return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": "it support"})])
-
-    fake = Submitter(GOOD)
-    out = run_agent("VPN drops", [], ["IT Support"], SEARCH, client=fake)
-    assert out["queue"] == "IT Support" and out["tool_calls"] == 1 and fake.calls == 2
+    fake = FakeClient(GOOD)
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    lookup = fake.by_role["writer"][1]["messages"][-1]
+    assert isinstance(lookup, ToolMessage) and "reinstall the VPN client" in lookup.content
+    assert "invoices" not in lookup.content and "<name>" not in lookup.content  # other team filtered, placeholders cleaned
+    assert out["trace"][1] == {"agent": "writer", "tool": "find_past_replies", "query": "vpn", "team": "IT Support", "found": 1}
+    # the reviewer was shown the decision and the reply
+    review_prompt = fake.by_role["reviewer"][0]["messages"][-1].content
+    assert "IT Support" in review_prompt and REPLY_TEXT in review_prompt
 
 
 @pytest.mark.parametrize("final", [
@@ -196,71 +222,129 @@ def test_agent_answers_via_submit_tool():
     "Sure! Here is my decision:\n" + json.dumps(GOOD) + "\nLet me know if you need more.",
     json.dumps({**GOOD, "queue": "it support", "priority": "High"}),
 ])
-def test_agent_parses_messy_json(final):
+def test_dispatcher_parses_messy_json(final):
     from api.agent import run_agent
-    out = run_agent("VPN drops", [], ["IT Support", "Billing and Payments"], SEARCH, client=FakeClient(final))
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=FakeClient(final))
     assert out["queue"] == "IT Support" and out["priority"] == "high"
 
 
-def test_agent_self_corrects_invalid_queue():
-    """An invented team is rejected, the model is told why, and its second answer is accepted."""
+def test_dispatcher_self_corrects_invalid_queue():
     from api.agent import run_agent
 
     class Corrector(FakeClient):
-        def _create(self, **kw):
-            if self.calls == 1:
-                return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": "Network Team"}, "s1")])
-            return _reply(tool_calls=[_call("submit_decision", GOOD, "s2")])
+        def dispatcher(self, req, n):
+            queue = "Network Team" if n == 1 else "IT Support"
+            return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": queue}, f"s{n}")])
 
     fake = Corrector(GOOD)
-    out = run_agent("VPN drops", [], ["IT Support", "Billing and Payments"], SEARCH, client=fake)
-    assert out["queue"] == "IT Support" and fake.calls == 2
-    feedback = fake.requests[1]["messages"][-1]
-    assert isinstance(feedback, ToolMessage) and feedback.tool_call_id == "s1"
-    assert "Rejected" in feedback.content and "Billing and Payments" in feedback.content
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    assert out["queue"] == "IT Support" and len(fake.by_role["dispatcher"]) == 2
+    feedback = fake.by_role["dispatcher"][1]["messages"][-1]
+    assert isinstance(feedback, ToolMessage) and feedback.tool_call_id == "s1" and "Rejected" in feedback.content
 
 
-def test_agent_rejects_invented_queue():
-    """If the model keeps inventing teams, the answer is rejected once its turns run out."""
+def test_dispatcher_rejects_invented_queue_after_its_turns():
     from api.agent import run_agent
-    fake = FakeClient({"queue": "Made Up Team", "priority": "low", "reason": "r", "draft_reply": "d"})
+    fake = FakeClient({"queue": "Made Up Team", "priority": "low", "reason": "r"})
     with pytest.raises(ValueError):
-        run_agent("x", [], ["IT Support"], lambda q, k: [], client=fake)
-    assert fake.calls == 4  # bounded: max_turns
+        run_agent("x", [], QUEUES, SEARCH, client=fake)
+    assert len(fake.by_role["dispatcher"]) == 4 and not fake.by_role["writer"]  # bounded, and nothing downstream ran
 
 
-def test_agent_rejects_reply_without_json():
+def test_dispatcher_rejects_reply_without_json():
     from api.agent import run_agent
     with pytest.raises(ValueError):
-        run_agent("x", [], ["IT Support"], lambda q, k: [], client=FakeClient("I think IT Support."))
+        run_agent("x", [], QUEUES, SEARCH, client=FakeClient("I think IT Support."))
 
 
-def test_agent_loop_is_bounded():
+def test_dispatcher_loop_is_bounded():
     from api.agent import run_agent
 
     class Looper(FakeClient):
-        def _create(self, **kw):  # keeps asking for tools until it is forced to submit
-            if kw.get("tool_choice") != "auto":
+        def dispatcher(self, req, n):  # keeps searching until it is forced to submit
+            if req["tool_choice"] != "auto":
                 return _reply(content=json.dumps(GOOD))
-            return _reply(tool_calls=[_call("search_similar_tickets", {}, f"t{self.calls}")])
+            return _reply(tool_calls=[_call("search_similar_tickets", {}, f"t{n}")])
 
     fake = Looper(GOOD)
-    out = run_agent("vpn", [], ["IT Support"], SEARCH, client=fake, max_turns=3)
-    assert fake.calls == 3 and out["tool_calls"] == 2 and out["queue"] == "IT Support"
-    assert fake.requests[-1]["tool_choice"] == "submit_decision"
+    out = run_agent("vpn", [], QUEUES, SEARCH, client=fake, max_turns=3)
+    assert len(fake.by_role["dispatcher"]) == 3 and out["queue"] == "IT Support"
+    assert fake.by_role["dispatcher"][-1]["tool_choice"] == "submit_decision"
 
 
-def test_agent_recovers_from_invented_tool():
+def test_dispatcher_recovers_from_invented_tool():
     from api.agent import run_agent
 
     class Inventor(FakeClient):
-        def _create(self, **kw):
-            if self.calls == 1:  # what Groq returns when gpt-oss calls a tool named "json"
+        def dispatcher(self, req, n):
+            if n == 1:  # what Groq returns when gpt-oss calls a tool named "json"
                 raise RuntimeError("Error code: 400 - Tool call validation failed: attempted to call tool 'json'")
             return _reply(tool_calls=[_call("submit_decision", GOOD)])
 
     fake = Inventor(GOOD)
-    out = run_agent("VPN drops", [], ["IT Support"], SEARCH, client=fake)
-    assert out["queue"] == "IT Support" and fake.calls == 2
-    nudge = fake.requests[1]["messages"][-1]
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    assert out["queue"] == "IT Support"
+    nudge = fake.by_role["dispatcher"][1]["messages"][-1]
     assert isinstance(nudge, HumanMessage) and "submit_decision" in nudge.content
+
+
+def test_reviewer_sends_routing_back_to_dispatcher():
+    from api.agent import run_agent
+
+    class Picky(FakeClient):
+        def dispatcher(self, req, n):
+            queue = "Billing and Payments" if n == 1 else "IT Support"
+            return _reply(tool_calls=[_call("submit_decision", {**GOOD, "queue": queue}, f"s{n}")])
+
+        def reviewer(self, req, n):
+            if n == 1:
+                return _reply(tool_calls=[_call("submit_review", {"approved": False, "issue": "routing",
+                                                                   "feedback": "This is a VPN problem, not billing."}, "r1")])
+            return super().reviewer(req, n)
+
+    fake = Picky(GOOD)
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    assert out["queue"] == "IT Support" and out["revisions"] == 1 and out["review"]["approved"]
+    redo = fake.by_role["dispatcher"][1]["messages"][1].content
+    assert "Billing and Payments" in redo and "not billing" in redo  # the dispatcher saw the feedback
+    assert len(fake.by_role["writer"]) == 3  # the reply was rewritten for the new team
+    assert "IT Support team" in fake.by_role["writer"][2]["messages"][0].content
+    assert any(e["summary"].startswith("Revision 1: asked the dispatcher") for e in out["agents"])
+
+
+def test_reviewer_sends_reply_back_to_writer():
+    from api.agent import run_agent
+
+    class Picky(FakeClient):
+        def writer(self, req, n):
+            if n in (1, 3):
+                return _reply(tool_calls=[_call("find_past_replies", {"query": "vpn"}, f"w{n}")])
+            text = "Please hold." * 3 if n == 2 else REPLY_TEXT
+            return _reply(tool_calls=[_call("submit_reply", {"draft_reply": text}, f"w{n}")])
+
+        def reviewer(self, req, n):
+            if n == 1:
+                return _reply(tool_calls=[_call("submit_review", {"approved": False, "issue": "reply",
+                                                                   "feedback": "Address the VPN issue."}, "r1")])
+            return super().reviewer(req, n)
+
+    fake = Picky(GOOD)
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    assert out["draft_reply"] == REPLY_TEXT and out["revisions"] == 1
+    assert len(fake.by_role["dispatcher"]) == 2  # routing was not redone
+    assert "Address the VPN issue." in fake.by_role["writer"][2]["messages"][1].content
+
+
+def test_revision_limit_returns_flagged_result():
+    from api.agent import MAX_REVISIONS, run_agent
+
+    class Grumpy(FakeClient):
+        def reviewer(self, req, n):
+            return _reply(tool_calls=[_call("submit_review", {"approved": False, "issue": "reply",
+                                                               "feedback": "Still not right."}, f"r{n}")])
+
+    fake = Grumpy(GOOD)
+    out = run_agent("VPN drops", [], QUEUES, SEARCH, client=fake)
+    assert out["revisions"] == MAX_REVISIONS and out["review"]["approved"] is False
+    assert len(fake.by_role["reviewer"]) == MAX_REVISIONS + 1
+    assert out["agents"][-1]["summary"].startswith("Revision limit reached")

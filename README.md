@@ -13,7 +13,7 @@ Fast machine learning handles the easy tickets. An AI assistant helps only with 
 ![LangGraph](https://img.shields.io/badge/LangGraph-1C3C3C?logo=langchain&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-49%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-52%20passing-2ea44f)
 
 [**Deploy your own**](#deploy) · [How it works](#how-it-works) · [Results](#results) · [Run it locally](#run-it-locally)
 
@@ -34,7 +34,7 @@ Support teams lose hours every day just deciding *who* should handle each ticket
 | 📥 **Auto-routing** | Every new ticket gets a team, a type (incident, request, problem, change) and a priority in about 20 ms. |
 | 🔁 **Remembers repeats** | If a near-identical ticket was solved before, it reuses that route, and is right **99.5%** of the time. |
 | 🚩 **Knows when it's unsure** | Low-confidence tickets go to **Needs review** with a best guess, instead of being routed blindly. |
-| 🤖 **AI second opinion** | On a flagged ticket, one click asks an AI assistant. It searches past tickets, then suggests a team, a priority and a reply, with its reason. |
+| 🤖 **AI agent team** | On a flagged ticket, one click sends it to three AI agents: a dispatcher picks the team, a reply writer drafts the answer and a reviewer checks both before a person decides. |
 | ✍️ **Ready-to-send replies** | Each ticket gets a draft reply based on how similar tickets were answered. Edit it, then copy it. |
 | 🧾 **Full history** | Accept, change, resolve or reopen. Every decision is logged on the ticket. |
 | 📄 **Bulk import** | Drop in a CSV of hundreds of tickets and they're all triaged at once. |
@@ -60,30 +60,36 @@ flowchart LR
 1. **Clean up.** Strips HTML and template junk, and masks personal details.
 2. **Seen before?** Compares the ticket with 9,500+ past tickets (TF-IDF + cosine similarity). Close match → reuse its team.
 3. **Model.** A TF-IDF + logistic regression classifier predicts team, type and priority, and shows the words that drove the decision.
-4. **Needs review.** Anything uncertain waits for a person, who can ask the AI assistant for a suggestion. The assistant is a **LangGraph agent** running open-weight **GPT-OSS 120B** on Groq's free API (see below).
+4. **Needs review.** Anything uncertain waits for a person, who can ask the AI agent team for a suggestion: three **LangGraph** agents running open-weight **GPT-OSS 120B** on Groq's free API (see below).
 
-### The AI agent (LangGraph)
+### The AI agent team (multi-agent, LangGraph)
 
 ```mermaid
 flowchart LR
-    S([start]) --> A[agent<br>LLM with 2 tools]
-    A -- "search_similar_tickets" --> T[search<br>past tickets]
-    T --> A
-    A -- "submit_decision" --> D{decide<br>valid team?}
-    D -- yes --> E([end])
-    D -- "no: tell the model why" --> A
-    A -- "invented a tool:<br>nudge" --> A
+    S([start]) --> SUP{supervisor}
+    SUP -- "1. route" --> D[🧭 dispatcher<br>searches past tickets,<br>picks team + priority]
+    SUP -- "2. draft" --> W[✍️ reply writer<br>reads that team's<br>past replies]
+    SUP -- "3. check" --> R[🔍 reviewer<br>checks team + reply]
+    D --> SUP
+    W --> SUP
+    R --> SUP
+    SUP -- "approved" --> E([👤 person accepts])
+    SUP -. "rejected: send back<br>with feedback (max 1)" .-> D
+    SUP -.-> W
 ```
 
-- **State machine, not a prompt chain.** A `StateGraph` with three nodes (`agent`, `search`, `decide`) and conditional edges. The state carries the message history, every search the agent ran and the turn count.
-- **Two tools.** `search_similar_tickets` looks up how comparable past tickets were routed. `submit_decision` returns the team, priority, reason and draft reply as structured arguments.
-- **Self-correction.** If the model names a team that doesn't exist, the `decide` node rejects it, sends the reason back as a tool result and lets the model try again.
-- **Bounded.** At most 4 model calls. On the last one the model is forced to call `submit_decision`, so it always ends with an answer or a clean failure.
-- **Every step is recorded.** Each search the agent ran is stored on the ticket and shown in the UI under "Why this answer".
+| Agent | Job | Tools |
+|---|---|---|
+| **Supervisor** | Decides who works next and handles send-backs. A rule-based LangGraph router, so it costs no model calls. | – |
+| **Dispatcher** | Reads the ticket and the classifier's guesses, checks how similar past tickets were routed, picks the team and priority with a reason. | `search_similar_tickets`, `submit_decision` |
+| **Reply writer** | Looks up how *the chosen team* answered similar tickets and writes a 2–4 sentence reply with no placeholders. | `find_past_replies`, `submit_reply` |
+| **Reviewer** | Checks that the team fits the ticket and the reply answers it. Approves, or sends the work back to the dispatcher (routing issue) or the writer (reply issue) with feedback. | `submit_review` |
 
-<div align="center">
-<img src="docs/screenshots/about.png" alt="About page with the four steps and accuracy numbers" width="85%">
-</div>
+- **Each agent is its own LangGraph subgraph** (`agent → tools → decide`) with structured output through a submit tool, a turn limit, and a forced submit on the last turn.
+- **Self-correction at two levels.** Inside an agent, an invalid answer (such as a team that doesn't exist) is sent back to that model with the reason. Across agents, the reviewer can send work back once.
+- **Recovers from a real model quirk:** GPT-OSS sometimes calls a tool that doesn't exist; the agent is nudged and retries.
+- **Fully traced.** The ticket stores every agent's step and tool call, and the UI shows the timeline under "Why this answer".
+- **Typical run:** 5 model calls and about 9 seconds per ticket on Groq's free tier.
 
 ## Results
 
@@ -113,10 +119,10 @@ Ticket type is predicted correctly **78.9%** of the time (baseline 38.7%).
 ## Engineering highlights
 
 - **Caught a data leak most projects miss.** 37% of tickets in the dataset are reworded copies of another ticket. With a normal random split, a ticket's twin sits in the training set and inflates accuracy from 41% to 54%. I grouped near-duplicates (cosine ≥ 0.7, connected components) and used `StratifiedGroupKFold`, so the reported numbers reflect truly new issues.
-- **Agentic workflow with LangGraph.** The assistant is a stateful graph with tool calling, conditional routing, a self-correction loop for invalid answers and recovery when the model invents a tool that doesn't exist (a real quirk of GPT-OSS on Groq that I hit in testing).
+- **Multi-agent system with LangGraph.** A supervisor graph coordinates three specialist agents (dispatcher, reply writer, reviewer), each a tool-calling subgraph with structured output. The reviewer can send work back to the agent at fault, and every agent corrects its own invalid answers and recovers when the model invents a tool that doesn't exist (a real quirk of GPT-OSS on Groq that I hit in testing).
 - **Guardrails on the LLM.** Structured output through a `submit_decision` tool, answers validated against the real team list, a capped number of steps, per-visitor rate limiting, and the API key kept on the server. If the AI fails, nothing else breaks.
 - **Model-agnostic AI layer.** Built on LangChain's `ChatOpenAI`, so it works with any OpenAI-compatible API: Groq by default, or fully offline with Ollama by changing one setting.
-- **Quality gate in CI.** GitHub Actions retrains the model on every push, fails the build if auto-routed accuracy drops below 75% or the model stops beating keyword rules, runs the 49 tests and builds the Docker image.
+- **Quality gate in CI.** GitHub Actions retrains the model on every push, fails the build if auto-routed accuracy drops below 75% or the model stops beating keyword rules, runs the 52 tests and builds the Docker image.
 - **Reply cleanup.** Past answers are full of placeholders like `Dear [Your Name]` and `<tel_num>`. A cleaner rewrites them into natural sentences. It was checked against all 9,536 past replies.
 
 ## Run it locally
@@ -180,7 +186,7 @@ The model is trained during the build, so the image is self-contained.
 <summary><b>Run the tests</b></summary>
 
 ```bash
-pytest -q        # 49 tests: cleaning, routing, inbox API, the LangGraph agent with a fake model, reply cleanup
+pytest -q        # 52 tests: cleaning, routing, inbox API, the agent team with a fake model, reply cleanup
 ```
 </details>
 
@@ -226,9 +232,10 @@ Interactive docs are served at **`/docs`**.
 
 ```
 triage/   data cleaning + PII masking, model, routing rules, similar-ticket search, training
-api/      FastAPI app, ticket storage (SQLite), LangGraph AI agent, reply cleanup
+api/      FastAPI app, ticket storage (SQLite), LangGraph multi-agent team, reply cleanup
 web/      the inbox UI: plain HTML, CSS and JavaScript, no framework
-tests/    49 pytest tests
+tests/    52 pytest tests
+scripts/  eval_agents.py: compares the AI team with the classifier on held-out hard tickets
 ```
 
 ## Data

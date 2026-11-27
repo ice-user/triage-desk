@@ -537,7 +537,16 @@
 
     // AI result
     if (t.ai && t.ai.reason) {
-      parts.push(el("div", { class: "callout ai" }, el("span", { class: "ttl" }, "AI assistant"), String(t.ai.reason)));
+      const team = Array.isArray(t.ai.agents) && t.ai.agents.length > 0;
+      const verdict = [];
+      if (team && t.ai.review) {
+        const rv = t.ai.review;
+        const revised = Number(t.ai.revisions) > 0 ? " (revised once)" : "";
+        verdict.push(rv.approved === false
+          ? el("span", { class: "verdict flag" }, `Reviewer flagged: ${String(rv.feedback || "needs a closer look")}${revised}`)
+          : el("span", { class: "verdict ok" }, `✓ Reviewed and approved${revised}`));
+      }
+      parts.push(el("div", { class: "callout ai" }, el("span", { class: "ttl" }, team ? "AI team" : "AI assistant"), String(t.ai.reason), verdict));
     }
     if (S.aiError[t.id]) parts.push(el("div", { class: "callout err", role: "alert" }, S.aiError[t.id]));
 
@@ -547,7 +556,7 @@
       if (!t.ai || busy) {
         const off = S.health && S.health.llm_enabled === false;
         const ask = el("button", { type: "button", class: "btn ai lg", disabled: busy || off, onclick: () => askAI(t.id) },
-          busy ? [el("span", { class: "spinner" }), "Asking AI…"] : [svg(ICON.spark), "Ask AI"]);
+          busy ? [el("span", { class: "spinner" }), "AI team working…"] : [svg(ICON.spark), "Ask AI"]);
         actions.append(ask);
         if (off && !S.aiError[t.id]) parts.push(el("p", { class: "hint" }, "AI assistant is off. Set GROQ_API_KEY on the server."));
       }
@@ -564,7 +573,7 @@
     }
     parts.push(actions);
     if (t.status === "needs_review" && S.health.llm_enabled && !t.ai && !busy) {
-      parts.push(el("p", { class: "hint" }, `The AI looks up similar past tickets before deciding. Uses ${aiLabel()}.`));
+      parts.push(el("p", { class: "hint" }, `Three AI agents work on it: a dispatcher picks the team, a reply writer drafts the answer and a reviewer checks both. Uses ${aiLabel()}.`));
     }
 
     return el("div", { class: "card decision" },
@@ -659,10 +668,38 @@
         s.t ? el("p", { class: "sim-t" }, s.t) : null,
         s.q ? teamBadge(s.q) : null)) : el("p", { class: "hint" }, "No similar past tickets found."));
 
-    const traceSec = trace.length ? el("div", { class: "why-sec full" }, el("h4", null, "What the AI looked up"),
-      trace.map((x) => el("p", { class: "trace-item" },
-        "Searched past tickets for “", String(x.query || "").slice(0, 90), "” and found: ",
-        el("b", null, (x.queues || []).join(", ") || "nothing")))) : null;
+    const agents = (t.ai && Array.isArray(t.ai.agents)) ? t.ai.agents : [];
+    const ROLE = { supervisor: "Supervisor", dispatcher: "Dispatcher", writer: "Reply writer", reviewer: "Reviewer" };
+    const traceLine = (x) => {
+      const qy = String(x.query || "").slice(0, 90);
+      if (x.agent === "writer") {
+        const n = Number(x.found) || 0;
+        return el("p", { class: "trace-item" }, el("span", { class: "role writer" }, ROLE.writer), ` Looked up ${n} past repl${n === 1 ? "y" : "ies"} from `,
+          el("b", null, String(x.team || "the team")), ` for “${qy}”`);
+      }
+      return el("p", { class: "trace-item" }, el("span", { class: "role dispatcher" }, ROLE.dispatcher), ` Searched past tickets for “${qy}” → `,
+        el("b", null, (x.queues || []).join(", ") || "nothing"));
+    };
+    const ai = t.ai || {};
+    const foot = [];
+    if (ai.llm_calls) foot.push(`${ai.llm_calls} model call${ai.llm_calls === 1 ? "" : "s"}`);
+    if (ai.tool_calls != null && (ai.llm_calls || agents.length)) foot.push(`${ai.tool_calls} tool call${ai.tool_calls === 1 ? "" : "s"}`);
+    if (Number(ai.latency_ms) > 0) foot.push(`${(ai.latency_ms / 1000).toFixed(1)} s`);
+    const traceSec = (agents.length || trace.length) ? el("div", { class: "why-sec full" },
+      el("h4", null, agents.length ? "How the AI team worked" : "What the AI looked up"),
+      agents.length ? el("ol", { class: "agent-steps" }, agents.map((a) => {
+        const key = ROLE[a.agent] ? a.agent : "supervisor";
+        const n = Number(a.llm_calls) || 0;
+        return el("li", { class: "agent-step" },
+          el("span", { class: `role ${key}` }, ROLE[a.agent] || cap(String(a.agent || "agent"))),
+          el("div", { class: "as-body" },
+            el("span", { class: "as-sum" }, String(a.summary || "")),
+            a.detail ? el("span", { class: "as-detail" }, String(a.detail)) : null,
+            n ? el("span", { class: "as-calls" }, `${n} model call${n === 1 ? "" : "s"}`) : null));
+      })) : null,
+      trace.length && agents.length ? el("h5", { class: "sub-h" }, "Tool calls") : null,
+      trace.map(traceLine),
+      foot.length && agents.length ? el("p", { class: "agent-foot" }, foot.join(" · ")) : null) : null;
 
     const maskedSec = t.masked_text ? el("div", { class: "why-sec full" }, el("h4", null, "What the model saw (personal details hidden)"),
       el("div", { class: "masked" }, t.masked_text)) : null;
@@ -924,14 +961,14 @@
     pane.replaceChildren(el("div", { class: "about" },
       el("div", null,
         el("h1", null, "About Triage Desk"),
-        el("p", { class: "lede" }, "Triage Desk reads incoming IT support tickets, sends each one to the right team, sets the type and priority, and drafts a first reply. When it isn't sure, it says so and leaves the call to a person, with an optional AI assistant for a second opinion.")),
+        el("p", { class: "lede" }, "Triage Desk reads incoming IT support tickets, sends each one to the right team, sets the type and priority, and drafts a first reply. When it isn't sure, it says so and leaves the call to a person, with an optional AI team for a second opinion: a dispatcher, a reply writer and a reviewer, coordinated by a supervisor.")),
       el("section", null,
         el("h2", null, "How a ticket is handled"),
         el("ol", { class: "steps" },
           el("li", null, el("b", null, "Clean up"), el("span", null, "Strip formatting and hide personal details like emails and phone numbers.")),
           el("li", null, el("b", null, "Seen before?"), el("span", null, "If a past ticket is almost the same, reuse its team and reply.")),
           el("li", null, el("b", null, "Model"), el("span", null, "Otherwise a model trained on past tickets picks the team, and only acts when it is confident.")),
-          el("li", null, el("b", null, "Needs review"), el("span", null, "Unsure tickets wait for a person. The AI assistant can look up similar tickets and suggest an answer.")))),
+          el("li", null, el("b", null, "Needs review"), el("span", null, "Unsure tickets wait for a person. The AI team takes over: a dispatcher picks the team, a reply writer drafts the answer from past replies, and a reviewer checks both before a person decides.")))),
       el("section", null,
         el("h2", null, "How well it works"),
         el("div", { class: "kpis" },
