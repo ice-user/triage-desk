@@ -1,113 +1,215 @@
-# Service Desk Triage Agent
+<div align="center">
 
-A ticket inbox for support teams. Every new ticket is read as it arrives, sent to the right team, given a type and priority, and gets a draft first reply. Simple, fast checks handle the easy tickets on their own; only the unclear ones are flagged for a person, with an optional AI suggestion (OpenAI's open-weight GPT-OSS 120B, via Groq's free API).
+# Triage Desk
 
-## What a support agent does with it
+**A help-desk inbox that reads every support ticket, sends it to the right team and drafts the first reply.**
+<br>
+Fast machine learning handles the easy tickets. An AI assistant helps only with the hard ones, and a person always has the final say.
 
-- **New tickets are sorted automatically.** Add one ticket, upload a CSV of many, or load the demo tickets. Each is triaged the moment it is saved.
-- **Unsure ones wait in "Needs review".** If the system has not seen a similar ticket and the model is not confident, the ticket is flagged with its best guess instead of being routed blindly.
-- **Ask the AI.** On a flagged ticket, the AI searches past tickets and suggests a team, a priority and a reply, with its reason. Nothing changes until you accept it.
-- **Edit and copy the reply.** The draft starts from the most similar past ticket's answer, with template placeholders removed. Change it as needed and copy it into your mail or helpdesk tool.
-- **Accept or resolve.** Change the team or priority if needed, then accept (routed) or mark it resolved. Every change is kept in the ticket's history.
+[![CI](https://github.com/ice-user/triage-desk/actions/workflows/ci.yml/badge.svg)](https://github.com/ice-user/triage-desk/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-47%20passing-2ea44f)
 
+[**Deploy your own**](#deploy) · [How it works](#how-it-works) · [Results](#results) · [Run it locally](#run-it-locally)
+
+<br>
+
+<img src="docs/screenshots/inbox.png" alt="Triage Desk inbox: ticket list on the left, a ticket with an AI suggestion and draft reply on the right" width="100%">
+
+</div>
+
+<br>
+
+## What it does
+
+Support teams lose hours every day just deciding *who* should handle each ticket. Triage Desk does that sorting the moment a ticket arrives:
+
+| | |
+|---|---|
+| 📥 **Auto-routing** | Every new ticket gets a team, a type (incident, request, problem, change) and a priority in about 20 ms. |
+| 🔁 **Remembers repeats** | If a near-identical ticket was solved before, it reuses that route, and is right **99.5%** of the time. |
+| 🚩 **Knows when it's unsure** | Low-confidence tickets go to **Needs review** with a best guess, instead of being routed blindly. |
+| 🤖 **AI second opinion** | On a flagged ticket, one click asks an AI assistant. It searches past tickets, then suggests a team, a priority and a reply, with its reason. |
+| ✍️ **Ready-to-send replies** | Each ticket gets a draft reply based on how similar tickets were answered. Edit it, then copy it. |
+| 🧾 **Full history** | Accept, change, resolve or reopen. Every decision is logged on the ticket. |
+| 📄 **Bulk import** | Drop in a CSV of hundreds of tickets and they're all triaged at once. |
+| 🔒 **Privacy first** | Emails, phone numbers, IP addresses, links and card numbers are masked before any model sees the text. |
+
+## How it works
+
+The cheap, explainable steps run first. Only tickets that are both **new** and **unclear** reach the AI.
+
+```mermaid
+flowchart LR
+    A([New ticket]) --> B[Clean up &<br>mask personal data]
+    B --> C{Seen a near-identical<br>ticket before?}
+    C -- "yes, ≥ 70% alike" --> R([✅ Routed automatically])
+    C -- no --> D{Model confident?}
+    D -- "yes, ≥ 60%" --> R
+    D -- no --> N([🚩 Needs review])
+    N -. optional .-> AI[🤖 AI assistant<br>searches past tickets<br>and suggests a team]
+    AI -.-> H([👤 A person accepts<br>or changes it])
+    N --> H
 ```
-ticket ─► 1. clean up + hide personal data ─► 2. seen this before? ─► 3. text classifier ─► 4. AI agent
-                                                                      (confident?)         (searches past tickets)
-```
+
+1. **Clean up.** Strips HTML and template junk, and masks personal details.
+2. **Seen before?** Compares the ticket with 9,500+ past tickets (TF-IDF + cosine similarity). Close match → reuse its team.
+3. **Model.** A TF-IDF + logistic regression classifier predicts team, type and priority, and shows the words that drove the decision.
+4. **Needs review.** Anything uncertain waits for a person. The AI assistant (open-weight **GPT-OSS 120B** on Groq's free API) can be asked for a suggestion. It uses tool calling to search similar tickets, and it must answer with one of the 10 real teams or the answer is rejected.
+
+<div align="center">
+<img src="docs/screenshots/about.png" alt="About page with the four steps and accuracy numbers" width="85%">
+</div>
 
 ## Results
 
-Measured on 2,384 tickets the system never saw during training.
+Tested on **2,384 tickets** the system never saw during training.
 
-| What | Result |
+<table>
+<tr>
+<td align="center"><h2>43%</h2>of tickets routed<br>with no human</td>
+<td align="center"><h2>80%</h2>accuracy on those<br>automatic routes</td>
+<td align="center"><h2>99.5%</h2>accuracy on<br>repeat tickets</td>
+<td align="center"><h2>~20 ms</h2>per ticket<br>on a normal CPU</td>
+</tr>
+</table>
+
+Picking the right team for **brand-new issues** (out of 10 teams):
+
+| Approach | Accuracy |
 |---|---:|
-| Tickets routed automatically, with no human | 42.9% |
-| Accuracy on those automatic routes | 80.5% |
-| Accuracy on repeat tickets (matched to a past ticket) | 99.5% |
-| Accuracy on brand-new issues: this model | **40.9%** |
-| Accuracy on brand-new issues: keyword rules | 31.0% |
-| Accuracy on brand-new issues: always pick the most common team | 28.6% |
-| Ticket type (incident, request, problem, change) | 78.9% |
+| Always guess the most common team | 28.6% |
+| Keyword rules | 31.0% |
+| **Triage Desk model** | **40.9%** |
 
-Tickets that are not routed automatically wait in "Needs review", where a person can ask the AI for a suggestion or decide themselves.
+Ticket type is predicted correctly **78.9%** of the time (baseline 38.7%).
+
+> **Why 41% on new issues isn't the whole story:** the dataset's team labels are noisy, so no model gets close to 100%. That's why Triage Desk only acts alone when it's confident (80% accurate there) and hands the rest to a person.
+
+## Engineering highlights
+
+- **Caught a data leak most projects miss.** 37% of tickets in the dataset are reworded copies of another ticket. With a normal random split, a ticket's twin sits in the training set and inflates accuracy from 41% to 54%. I grouped near-duplicates (cosine ≥ 0.7, connected components) and used `StratifiedGroupKFold`, so the reported numbers reflect truly new issues.
+- **Guardrails on the LLM.** Strict tool-calling with a `submit_decision` tool, a capped number of steps, answers validated against the real team list, per-visitor rate limiting, and the API key kept on the server. If the AI fails, nothing else breaks.
+- **Model-agnostic AI layer.** Works with any OpenAI-compatible API: Groq by default, or fully offline with Ollama by changing one setting.
+- **Quality gate in CI.** GitHub Actions retrains the model on every push, fails the build if auto-routed accuracy drops below 75% or the model stops beating keyword rules, runs the 47 tests and builds the Docker image.
+- **Reply cleanup.** Past answers are full of placeholders like `Dear [Your Name]` and `<tel_num>`. A cleaner rewrites them into natural sentences. It was checked against all 9,536 past replies.
 
 ## Run it locally
 
-**On Windows:** double-click `start.bat`. The first time, it asks for your free Groq key (or leave it blank to run without the AI), then opens the app at http://localhost:8010.
+**Windows, easiest:** double-click **`start.bat`**. The first time, it asks for your free Groq key (or press Enter to skip the AI). It trains the model if needed and opens http://localhost:8010.
 
-**Anywhere:**
+**Any OS:**
 
 ```bash
+git clone https://github.com/ice-user/triage-desk.git
+cd triage-desk
 pip install -r requirements.txt
-python -m triage.train                  # prepares data and trains the model (~40 s)
-export GROQ_API_KEY=gsk_...             # optional: turns on the AI agent
+python -m triage.train                  # prepare data + train the model (~40 s)
+export GROQ_API_KEY=gsk_...             # optional: turns on the AI assistant
 uvicorn api.main:app --port 8000        # open http://localhost:8000
-pytest -q                               # run the tests
 ```
 
-**Free AI key:** sign up at [console.groq.com/keys](https://console.groq.com/keys) and create a key. Without one, everything except the AI agent still works.
+Then click **Load sample tickets** to fill the inbox.
 
-**Or run the AI fully offline with Ollama:** install [Ollama](https://ollama.com), run `ollama pull llama3.1`, then start the app with `LLM_BASE_URL=http://localhost:11434/v1` and `LLM_MODEL=llama3.1`. No key needed.
+**Free AI key:** create one at [console.groq.com/keys](https://console.groq.com/keys). Everything except the AI assistant works without it.
 
-| Setting | Default | Purpose |
+<details>
+<summary><b>Run the AI fully offline with Ollama</b></summary>
+
+Install [Ollama](https://ollama.com), run `ollama pull llama3.1`, then start the app with:
+
+```bash
+export LLM_BASE_URL=http://localhost:11434/v1
+export LLM_MODEL=llama3.1
+uvicorn api.main:app --port 8000
+```
+
+No key needed.
+</details>
+
+<details>
+<summary><b>Settings</b></summary>
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `GROQ_API_KEY` | (none) | Turns on the AI agent |
+| `GROQ_API_KEY` | *(none)* | Turns on the AI assistant |
 | `LLM_MODEL` | `openai/gpt-oss-120b` | Which model to use |
 | `LLM_BASE_URL` | `https://api.groq.com/openai/v1` | Any OpenAI-compatible server, e.g. Ollama |
 | `AGENT_LIMIT_PER_HOUR` | `40` | AI calls allowed per visitor per hour |
-| `DB_PATH` | `instance/tickets.db` | Where tickets are saved |
+| `DB_PATH` | `instance/tickets.db` | Where tickets are saved (SQLite) |
 
-Tickets are stored in a single SQLite file, `instance/tickets.db`, created on first use (kept out of git). Delete it to start with an empty inbox.
+</details>
 
-With Docker: `docker build -t triage . && docker run -p 8000:8000 -e GROQ_API_KEY=$KEY triage`
+<details>
+<summary><b>Docker</b></summary>
+
+```bash
+docker build -t triage-desk .
+docker run -p 8000:8000 -e GROQ_API_KEY=$GROQ_API_KEY triage-desk
+```
+
+The model is trained during the build, so the image is self-contained.
+</details>
+
+<details>
+<summary><b>Run the tests</b></summary>
+
+```bash
+pytest -q        # 47 tests: cleaning, routing, inbox API, AI loop with a fake client, reply cleanup
+```
+</details>
 
 ## Deploy
 
-**Render (free tier):** push to GitHub, then on Render choose New → Blueprint and pick the repo. `render.yaml` sets up the service and health check and asks for `GROQ_API_KEY`.
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ice-user/triage-desk)
 
-**Hugging Face Spaces:** create a Docker Space, push this repo to it, add `GROQ_API_KEY` as a secret and a `PORT=7860` variable.
+Click the button, sign in with GitHub, and paste your Groq key when asked. `render.yaml` sets up the rest. The first build takes about 5 minutes.
 
-The free Render tier sleeps after inactivity, so the first request can take about a minute. Its disk is wiped on every redeploy, so saved tickets there are a demo store only; use a paid disk (and point `DB_PATH` at it) to keep them.
+On Render's free plan the app sleeps after 15 minutes idle (the first visit then takes about a minute), and the inbox resets on each redeploy, which is fine for a demo.
 
-## How it stays safe and cheap
+<details>
+<summary><b>Hugging Face Spaces instead</b></summary>
 
-- The AI only sees the hard tickets; the rest are handled in about 20 ms on a normal CPU, for free, with the words that drove each decision shown.
-- The AI must pick one of the 10 real teams, or its answer is thrown out. If it fails, the rest of the app keeps working.
-- Emails, phone numbers, IP addresses, links and card numbers are hidden before any model sees the ticket.
-- AI calls are limited per visitor, and the API key stays on the server.
-- Automated checks block a release if accuracy drops.
-
-## Tech stack
-
-Python, FastAPI, scikit-learn, GPT-OSS 120B on Groq (via the OpenAI Python SDK), plain HTML/CSS/JavaScript, Docker, GitHub Actions, Render.
-
-## Technical details
-
-- Classifier: TF-IDF features with logistic regression. Repeat tickets are found by cosine similarity (≥ 0.7) to past tickets; the classifier routes on its own only at confidence ≥ 0.6.
-- About 37% of the dataset's tickets are reworded copies of another ticket. To keep the "brand-new issues" numbers honest, near-copies are kept on the same side of the train/test split (grouped cross-validation, `StratifiedGroupKFold`).
-- The AI agent uses tool calling with one tool, `search_similar_tickets`, a capped number of steps, and strict JSON output.
-- Each ticket stores the full triage result, the AI's answer (if run) and a plain-English history of every change.
+Create a **Docker** Space, push this repo to it, add `GROQ_API_KEY` as a secret and set the variable `PORT=7860`.
+</details>
 
 ## API
 
-Interactive docs at `/docs`.
+Interactive docs are served at **`/docs`**.
+
+<details>
+<summary><b>Endpoints</b></summary>
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/tickets?status=&team=&q=&limit=200` | Inbox, newest first, with counts per status |
-| POST | `/api/tickets` | Add a ticket (`subject`, `body`, `requester`); it is triaged straight away |
-| POST | `/api/tickets/bulk` | Add up to 500 tickets at once |
-| POST | `/api/tickets/demo` | Load about 25 held-out example tickets |
-| GET | `/api/tickets/{id}` | One ticket |
-| PATCH | `/api/tickets/{id}` | Change `team`, `priority`, `type`, `reply` or `status` (`routed` = accept, `resolved` = done) |
-| POST | `/api/tickets/{id}/ai` | Ask the AI for a suggestion (the ticket still needs accepting) |
-| DELETE | `/api/tickets/{id}` | Delete a ticket |
-| GET | `/api/teams` | The 10 team names |
-| POST | `/api/triage` | Triage one ticket without saving it |
-| POST | `/api/triage/batch` | Triage up to 500 tickets without saving them |
-| POST | `/api/agent` | Run the AI on any text |
-| GET | `/api/metrics`, `/api/health` | Model results and service status |
+| `GET` | `/api/tickets?status=&team=&q=` | Inbox, newest first, with counts per status |
+| `POST` | `/api/tickets` | Add a ticket (`subject`, `body`, `requester`); triaged straight away |
+| `POST` | `/api/tickets/bulk` | Add up to 500 tickets at once |
+| `POST` | `/api/tickets/demo` | Load ~25 sample tickets |
+| `GET` | `/api/tickets/{id}` | One ticket, with its triage details and history |
+| `PATCH` | `/api/tickets/{id}` | Change `team`, `priority`, `type`, `reply` or `status` |
+| `POST` | `/api/tickets/{id}/ai` | Ask the AI assistant for a suggestion |
+| `DELETE` | `/api/tickets/{id}` | Delete a ticket |
+| `GET` | `/api/teams` | The 10 team names |
+| `POST` | `/api/triage` | Triage text without saving it |
+| `POST` | `/api/triage/batch` | Triage up to 500 texts without saving |
+| `GET` | `/api/metrics` · `/api/health` | Model evaluation and service status |
+
+</details>
+
+## Project structure
+
+```
+triage/   data cleaning + PII masking, model, routing rules, similar-ticket search, training
+api/      FastAPI app, ticket storage (SQLite), AI assistant loop, reply cleanup
+web/      the inbox UI: plain HTML, CSS and JavaScript, no framework
+tests/    47 pytest tests
+```
 
 ## Data
 
-About 12,000 English tickets from a public **synthetic** dataset (Tobias Bueck, *customer-support-tickets*, CC BY-NC 4.0). Its team labels are noisy, which limits how accurate any model can be. To use real data, export tickets from ServiceNow or Jira with the columns `subject, body, answer, type, queue, priority` and retrain.
+About 12,000 English tickets from a public **synthetic** dataset: *customer-support-tickets* by Tobias Bueck (CC BY-NC 4.0). To use real data, export tickets from ServiceNow or Jira with the columns `subject, body, answer, type, queue, priority` and retrain.
