@@ -121,7 +121,7 @@
   class ApiError extends Error {
     constructor(msg, status) { super(msg); this.status = status; }
   }
-  async function api(path, { method = "GET", body } = {}) {
+  async function api(path, { method = "GET", body, auth = false, quiet = false } = {}) {
     let r;
     try {
       r = await fetch(path, {
@@ -139,7 +139,10 @@
       else if (Array.isArray(data.detail) && data.detail.length) {
         msg = data.detail.map((d) => `${(d.loc || []).filter((x) => x !== "body").join(".") || "input"}: ${d.msg}`).join("; ");
       }
-      throw new ApiError(msg, r.status);
+      const err = new ApiError(msg, r.status);
+      if (r.status === 401 && !auth) { err.silent = true; onUnauthorized(); }
+      else if (r.status === 403 && !quiet) { err.silent = true; toast(msg, "err", 5000); }
+      throw err;
     }
     return data;
   }
@@ -162,7 +165,16 @@
     cursor: -1,
     aiBusy: new Set(),
     aiError: {},
+    live: {},
+    user: null,
+    authConfig: null,
   };
+  const role = () => (S.user && S.user.role) || "viewer";
+  const canWrite = () => role() === "agent" || role() === "admin";
+  const isAdmin = () => role() === "admin";
+  const aiOffMessage = () => isAdmin()
+    ? "AI assistant is off. Set GROQ_API_KEY on the server."
+    : "The AI assistant is turned off on this server.";
   let listSeq = 0;
 
   // ---------------------------------------------------------------- toasts
@@ -178,6 +190,7 @@
     const [a, b] = h.split("/");
     if (a === "ticket" && /^\d+$/.test(b || "")) return { name: "ticket", id: Number(b) };
     if (a === "about") return { name: "about" };
+    if (a === "team") return { name: "team" };
     if (VIEW_LABEL[a]) return { name: "list", view: a };
     return { name: "list", view: "needs_review" };
   }
@@ -185,14 +198,18 @@
   const isWide = () => window.matchMedia("(min-width: 1101px)").matches;
 
   async function onRoute() {
-    const r = parseHash();
+    if (!S.user) return;
+    let r = parseHash();
+    if (r.name === "team" && !isAdmin()) { history.replaceState(null, "", "#/needs_review"); r = parseHash(); }
     S.route = r;
     closeNav();
     const app = $("app");
     const about = r.name === "about";
+    const team = r.name === "team";
     $("aboutPane").hidden = !about;
-    $("listPane").hidden = about;
-    $("detailPane").hidden = about;
+    $("teamPane").hidden = !team;
+    $("listPane").hidden = about || team;
+    $("detailPane").hidden = about || team;
     app.classList.toggle("has-detail", r.name === "ticket");
 
     if (r.name === "list") {
@@ -207,6 +224,8 @@
       await loadTicket(r.id);
     } else if (about) {
       renderAbout();
+    } else if (team) {
+      renderTeam();
     }
     renderNav();
   }
@@ -280,9 +299,9 @@
 
   // ---------------------------------------------------------------- sidebar
   function renderNav() {
-    const active = S.route.name === "about" ? "about" : S.view;
+    const active = S.route.name === "about" || S.route.name === "team" ? S.route.name : S.view;
     document.querySelectorAll(".nav-item[data-view]").forEach((a) => {
-      const on = a.dataset.view === active && (S.route.name !== "about" || active === "about");
+      const on = a.dataset.view === active;
       a.classList.toggle("active", on);
       if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
@@ -301,7 +320,7 @@
     const ul = $("teamList");
     ul.replaceChildren();
     const mk = (team, label) => el("li", null, el("button", {
-      type: "button", class: "nav-item as-btn", "data-team": team,
+      type: "button", class: "nav-item as-btn", "data-team": team, "aria-label": team ? `Filter by team: ${label}` : "Show all teams",
       onclick: () => setTeam(team === S.team ? "" : team),
     }, team ? el("span", { class: "swatch", style: `background:${teamColor(team)}` }) : el("span", { class: "swatch", style: "background:transparent;border:1px solid var(--line-strong)" }),
     el("span", { class: "nav-label", title: label }, label)));
@@ -315,7 +334,7 @@
     S.cursor = -1;
     renderNav();
     closeNav();
-    if (S.route.name === "about") location.hash = listHash();
+    if (S.route.name === "about" || S.route.name === "team") location.hash = listHash();
     else loadList();
   }
   function openNav() { $("app").classList.add("nav-open"); $("scrim").hidden = false; $("menuBtn").setAttribute("aria-expanded", "true"); }
@@ -404,7 +423,7 @@
         toast(`Loaded ${fmtInt(r.created)} sample tickets`);
         await loadList();
       } catch (e) {
-        toast(e.message, "err", 5000);
+        if (!e.silent) toast(e.message, "err", 5000);
         demoBtn.disabled = false;
         demoBtn.textContent = "Load sample tickets";
       }
@@ -414,9 +433,12 @@
       el("h2", null, "Your inbox is empty"),
       el("p", null, "Triage Desk reads each support ticket, routes it to the right team, sets the priority and drafts a first reply."),
       el("div", { class: "actions" },
-        el("button", { type: "button", class: "btn", onclick: openNew }, "New ticket"),
-        el("button", { type: "button", class: "btn", onclick: openImport }, "Import CSV"),
-        demoBtn));
+        canWrite() ? el("button", { type: "button", class: "btn", onclick: openNew }, "New ticket") : null,
+        isAdmin() ? el("button", { type: "button", class: "btn", onclick: openImport }, "Import CSV") : null,
+        isAdmin() ? demoBtn : null),
+      !isAdmin() ? el("p", { class: "hint" }, canWrite()
+        ? "Create a ticket to get started, or ask an admin to load sample tickets."
+        : "You have read-only access. An admin can load sample tickets or add tickets for you to review.") : null);
   }
 
   function clearFilters() {
@@ -478,13 +500,13 @@
     const activity = renderActivity(t);
     const decision = renderDecision(t);
 
-    const del = el("button", { type: "button", class: "btn sm danger-link", onclick: () => deleteTicket(t) }, "Delete ticket");
+    const del = isAdmin() ? el("button", { type: "button", class: "btn sm danger-link", onclick: () => deleteTicket(t) }, "Delete ticket") : null;
 
     box.replaceChildren(
       back, head,
       el("div", { class: "d-grid" },
         el("div", { class: "d-col" }, message, reply, why),
-        el("div", { class: "d-col" }, decision, activity, el("div", { class: "d-foot o-6" }, del))));
+        el("div", { class: "d-col" }, decision, activity, del ? el("div", { class: "d-foot o-6" }, del) : null)));
     message.classList.add("o-1"); decision.classList.add("o-2"); reply.classList.add("o-3"); why.classList.add("o-4");
     if (keepReply) keepReply.focus();
   }
@@ -508,14 +530,15 @@
 
   function renderDecision(t) {
     const busy = S.aiBusy.has(t.id);
-    const teamSel = el("select", { id: "fTeam", "aria-label": "Team" },
+    const ro = !canWrite();
+    const teamSel = el("select", { id: "fTeam", "aria-label": "Team", disabled: ro },
       (S.teams.includes(t.team) ? S.teams : [t.team, ...S.teams]).map((n) => el("option", { value: n, selected: n === t.team }, n)));
     teamSel.addEventListener("change", () => patch(t.id, { team: teamSel.value }, [teamSel], `Moved to ${teamSel.value}`));
 
-    const typeSel = el("select", { id: "fType", "aria-label": "Type" },
+    const typeSel = el("select", { id: "fType", "aria-label": "Type", disabled: ro },
       (TYPES.includes(t.type) ? TYPES : [t.type, ...TYPES]).map((n) => el("option", { value: n, selected: n === t.type }, n)));
     typeSel.addEventListener("change", () => patch(t.id, { type: typeSel.value }, [typeSel]));
-    const prioSel = el("select", { id: "fPrio", "aria-label": "Priority" },
+    const prioSel = el("select", { id: "fPrio", "aria-label": "Priority", disabled: ro },
       (PRIORITIES.includes(t.priority) ? PRIORITIES : [t.priority, ...PRIORITIES]).map((n) => el("option", { value: n, selected: n === t.priority }, cap(n))));
     prioSel.addEventListener("change", () => patch(t.id, { priority: prioSel.value }, [prioSel]));
 
@@ -548,17 +571,20 @@
       }
       parts.push(el("div", { class: "callout ai" }, el("span", { class: "ttl" }, team ? "AI team" : "AI assistant"), String(t.ai.reason), verdict));
     }
+    if (busy && S.live[t.id]) parts.push(renderLive(t.id));
     if (S.aiError[t.id]) parts.push(el("div", { class: "callout err", role: "alert" }, S.aiError[t.id]));
 
     // Actions per status
     const actions = el("div", { class: "actions-row" });
-    if (t.status === "needs_review") {
+    if (ro) {
+      parts.push(el("p", { class: "hint" }, "Read-only access: you can look at this ticket but not change it."));
+    } else if (t.status === "needs_review") {
       if (!t.ai || busy) {
         const off = S.health && S.health.llm_enabled === false;
         const ask = el("button", { type: "button", class: "btn ai lg", disabled: busy || off, onclick: () => askAI(t.id) },
           busy ? [el("span", { class: "spinner" }), "AI team working…"] : [svg(ICON.spark), "Ask AI"]);
         actions.append(ask);
-        if (off && !S.aiError[t.id]) parts.push(el("p", { class: "hint" }, "AI assistant is off. Set GROQ_API_KEY on the server."));
+        if (off && !S.aiError[t.id]) parts.push(el("p", { class: "hint" }, aiOffMessage()));
       }
       actions.append(el("button", { type: "button", class: "btn success lg", disabled: busy, onclick: (e) => setStatus(t.id, "routed", e.currentTarget) },
         svg(ICON.check), t.ai ? "Accept AI suggestion" : "Accept"));
@@ -571,8 +597,8 @@
     } else if (t.status === "resolved") {
       actions.append(el("button", { type: "button", class: "btn lg", onclick: (e) => setStatus(t.id, "routed", e.currentTarget) }, svg(ICON.reopen), "Reopen"));
     }
-    parts.push(actions);
-    if (t.status === "needs_review" && S.health.llm_enabled && !t.ai && !busy) {
+    if (actions.childNodes.length) parts.push(actions);
+    if (!ro && t.status === "needs_review" && S.health.llm_enabled && !t.ai && !busy) {
       parts.push(el("p", { class: "hint" }, `Three AI agents work on it: a dispatcher picks the team, a reply writer drafts the answer and a reviewer checks both. Uses ${aiLabel()}.`));
     }
 
@@ -585,7 +611,7 @@
   const replyTimers = {};
   function renderReply(t, keep) {
     const state = el("span", { class: "save-state", id: "saveState", "aria-live": "polite" });
-    const ta = keep || el("textarea", { id: "replyBox", "aria-label": "Draft reply", spellcheck: true, "data-id": String(t.id) });
+    const ta = keep || el("textarea", { id: "replyBox", "aria-label": "Draft reply", spellcheck: true, "data-id": String(t.id), readOnly: !canWrite() });
     if (!keep) ta.value = t.reply || "";
     let lastSaved = t.reply || "";
     const save = async () => {
@@ -625,7 +651,7 @@
     });
     return el("div", { class: "card reply" },
       el("div", { class: "card-head" }, el("h3", null, el("label", { for: "replyBox" }, "Draft reply")),
-        t.ai && t.ai.draft_reply ? el("span", { class: "tag ai" }, "Written by AI") : el("span", { class: "hint" }, "Edit before sending")),
+        t.ai && t.ai.draft_reply ? el("span", { class: "tag ai" }, "Written by AI") : el("span", { class: "hint" }, canWrite() ? "Edit before sending" : "Read-only")),
       el("div", { class: "card-body" }, ta,
         el("div", { class: "reply-foot" }, copyBtn, state)));
   }
@@ -701,12 +727,30 @@
       trace.map(traceLine),
       foot.length && agents.length ? el("p", { class: "agent-foot" }, foot.join(" · ")) : null) : null;
 
+    const u = ai.usage;
+    let usageSec = null;
+    if (u && typeof u === "object") {
+      const by = u.by_agent && typeof u.by_agent === "object" ? Object.entries(u.by_agent) : [];
+      const secs = (ms) => (Number(ms) > 0 ? `${(Number(ms) / 1000).toFixed(1)} s` : "–");
+      usageSec = el("div", { class: "why-sec full" }, el("h4", null, "Usage"),
+        el("p", { class: "agent-foot flat" },
+          el("b", null, `${fmtInt(u.total_tokens)} tokens`),
+          ` (${fmtInt(u.input_tokens)} in, ${fmtInt(u.output_tokens)} out) · model time ${secs(u.llm_ms)}`),
+        by.length ? el("div", { class: "table-wrap" }, el("table", { class: "usage-table" },
+          el("thead", null, el("tr", null, ["Agent", "Calls", "Tokens", "Model time"].map((h, i) => el("th", { class: i ? "num" : "" }, h)))),
+          el("tbody", null, by.map(([k, v]) => el("tr", null,
+            el("td", null, ROLE[k] || cap(k)),
+            el("td", { class: "num" }, fmtInt(v && v.llm_calls)),
+            el("td", { class: "num" }, fmtInt(((v && v.input_tokens) || 0) + ((v && v.output_tokens) || 0))),
+            el("td", { class: "num" }, secs(v && v.llm_ms))))))) : null);
+    }
+
     const maskedSec = t.masked_text ? el("div", { class: "why-sec full" }, el("h4", null, "What the model saw (personal details hidden)"),
       el("div", { class: "masked" }, t.masked_text)) : null;
 
     return el("details", { class: "card why", open: !!open },
       el("summary", null, "Why this answer"),
-      el("div", { class: "why-body" }, rankSec, evSec, simSec, traceSec, maskedSec));
+      el("div", { class: "why-body" }, rankSec, evSec, simSec, traceSec, usageSec, maskedSec));
   }
 
   function renderActivity(t) {
@@ -715,7 +759,8 @@
       el("div", { class: "card-head" }, el("h3", null, "Activity")),
       el("div", { class: "card-body" },
         hist.length ? el("ol", { class: "timeline" }, hist.map((h) => el("li", null,
-          el("div", { class: "tl-detail" }, h.detail || cap(String(h.action || "").replace(/_/g, " "))),
+          el("div", { class: "tl-detail" }, h.detail || cap(String(h.action || "").replace(/_/g, " ")),
+            h.by ? el("span", { class: "tl-by" }, ` · by ${h.by}`) : null),
           el("time", { class: "tl-when", datetime: h.at, title: fullTime(h.at) }, relTime(h.at)))))
           : el("p", { class: "hint" }, "No activity yet.")));
   }
@@ -729,7 +774,7 @@
       if (okMsg) toast(okMsg);
       return t;
     } catch (e) {
-      toast(`Couldn't save: ${e.message}`, "err", 5000);
+      if (!e.silent) toast(`Couldn't save: ${e.message}`, "err", 5000);
       renderDetail(); // restore the server state in the controls
       return null;
     } finally {
@@ -745,24 +790,164 @@
     else if (btn && btn.isConnected) btn.disabled = false;
   }
 
+  // ---- live AI run (streamed)
+  const LIVE_AGENTS = [["dispatcher", "Dispatcher"], ["writer", "Reply writer"], ["reviewer", "Reviewer"]];
+  const newLive = () => ({
+    agents: Object.fromEntries(LIVE_AGENTS.map(([k]) => [k, { state: "waiting", text: "", summary: "", tools: [] }])),
+    notes: [],   // supervisor steps: { text, after } where after = index of the last agent that had started
+    last: -1,
+  });
+  const agentIdx = (k) => LIVE_AGENTS.findIndex(([a]) => a === k);
+
+  function toolLine(x) {
+    const q = String(x.query || "").slice(0, 90);
+    if (x.agent === "writer") {
+      const n = Number(x.found) || 0;
+      return `Looked up ${n} past repl${n === 1 ? "y" : "ies"}${x.team ? " from " + x.team : ""}${q ? ` for “${q}”` : ""}`;
+    }
+    const qs = Array.isArray(x.queues) ? x.queues.join(", ") : "";
+    return `Searched past tickets${q ? ` for “${q}”` : ""}${qs ? ` → ${qs}` : ""}`;
+  }
+
+  function onLiveEvent(id, type, d) {
+    const L = S.live[id];
+    if (!L || !d || typeof d !== "object") return;
+    const idx = agentIdx(d.agent);
+    const A = idx >= 0 ? L.agents[d.agent] : null;
+    if (type === "thinking" && A) {
+      if (A.state !== "done") { A.state = "working"; A.text = d.agent === "reviewer" ? "Reviewing the answer…" : d.agent === "writer" ? "Drafting a reply…" : "Choosing a team…"; }
+      L.last = Math.max(L.last, idx);
+    } else if (type === "tool" && A) {
+      A.state = "working";
+      A.text = d.agent === "writer" ? "Looking up past replies…" : "Searching past tickets…";
+      A.tools.push(toolLine(d));
+      L.last = Math.max(L.last, idx);
+    } else if (type === "step") {
+      if (A) { A.state = "done"; A.summary = String(d.summary || "Done"); L.last = Math.max(L.last, idx); }
+      else if (d.agent === "supervisor") L.notes.push({ text: String(d.summary || ""), after: L.last });
+    }
+    updateLive(id);
+  }
+
+  function renderLive(id) {
+    const L = S.live[id] || newLive();
+    const rows = [];
+    const notesAfter = (i) => L.notes.filter((n) => n.after === i).map((n) => el("div", { class: "live-link" }, el("span", { class: "ll-line", "aria-hidden": "true" }), n.text));
+    rows.push(...notesAfter(-1));
+    LIVE_AGENTS.forEach(([k, label], i) => {
+      const A = L.agents[k];
+      const status = A.state === "working" ? el("span", { class: "spinner" })
+        : A.state === "done" ? svg(ICON.check) : el("span", { class: "wait-dot", "aria-hidden": "true" });
+      rows.push(el("div", { class: `live-row ${A.state}` },
+        el("span", { class: `role ${k}` }, label),
+        el("div", { class: "lr-body" },
+          el("span", { class: "lr-status" }, status,
+            el("span", null, A.state === "done" ? A.summary : A.state === "working" ? (A.text || "Working…") : "Waiting")),
+          A.tools.map((t) => el("span", { class: "lr-tool" }, t)))));
+      rows.push(...notesAfter(i));
+    });
+    return el("div", { class: "live", id: "livePanel", "aria-label": "AI team progress" }, rows);
+  }
+  function updateLive(id) {
+    if (!S.ticket || S.ticket.id !== id) return;
+    const p = document.getElementById("livePanel");
+    if (p) p.replaceWith(renderLive(id));
+  }
+
+  /** Parse SSE frames out of a growing text buffer; returns the unconsumed rest. */
+  function drainSSE(buf, onFrame) {
+    // A "\r" at the very end may be half of a "\r\n" split across chunks: hold it back.
+    const held = buf.endsWith("\r") ? "\r" : "";
+    buf = buf.slice(0, buf.length - held.length).replace(/\r\n?/g, "\n");
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      parseFrame(buf.slice(0, i), onFrame);
+      buf = buf.slice(i + 2);
+    }
+    return buf + held;
+  }
+  function parseFrame(frame, onFrame) {
+    let type = "message";
+    const data = [];
+    for (const line of frame.split("\n")) {
+      if (!line || line[0] === ":") continue;
+      const c = line.indexOf(":");
+      const field = c < 0 ? line : line.slice(0, c);
+      let val = c < 0 ? "" : line.slice(c + 1);
+      if (val[0] === " ") val = val.slice(1);
+      if (field === "event") type = val;
+      else if (field === "data") data.push(val);
+    }
+    if (!data.length) return;
+    let d;
+    try { d = JSON.parse(data.join("\n")); } catch { return; }
+    onFrame(type, d);
+  }
+
+  const aiFail = (msg, status, extra) => Object.assign(new ApiError(msg, status), extra || {});
+  async function streamAskAI(id) {
+    let r;
+    try { r = await fetch(`/api/tickets/${id}/ai/stream`, { method: "POST", headers: { accept: "text/event-stream" } }); }
+    catch { throw aiFail("Can't reach the server. Check your connection and try again.", 0, { fallback: true }); }
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 401) onUnauthorized();
+      throw aiFail(typeof data.detail === "string" ? data.detail : `Request failed (${r.status})`, r.status,
+        { fallback: r.status === 404 || r.status === 405, silent: r.status === 401 });
+    }
+    if (!r.body || !r.body.getReader) throw aiFail("Streaming isn't supported here.", 0, { fallback: true });
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", got = false, ticket = null, errDetail = null;
+    const onFrame = (type, d) => {
+      got = true;
+      if (type === "ticket") ticket = d;
+      else if (type === "error") errDetail = typeof d.detail === "string" ? d.detail : "unknown error";
+      else onLiveEvent(id, type, d);
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf = drainSSE(buf + dec.decode(value, { stream: true }), onFrame);
+      }
+      buf = drainSSE(buf + dec.decode() + "\n\n", onFrame);
+    } catch {
+      if (!ticket && !errDetail && !got) throw aiFail("Connection lost", 0, { fallback: true });
+    }
+    if (ticket) return ticket;
+    if (errDetail) throw aiFail(errDetail, 502, { streamDetail: errDetail });
+    if (!got) throw aiFail("No response from the stream.", 0, { fallback: true });
+    throw aiFail("The connection dropped before the AI finished. Nothing was changed; try again.", 0);
+  }
+
   async function askAI(id) {
     S.aiBusy.add(id);
+    S.live[id] = newLive();
     delete S.aiError[id];
     if (S.ticket && S.ticket.id === id) renderDetail();
     try {
-      const t = await api(`/api/tickets/${id}/ai`, { method: "POST" });
-      S.aiBusy.delete(id);
+      let t;
+      try { t = await streamAskAI(id); }
+      catch (e) {
+        if (!e.fallback) throw e;
+        t = await api(`/api/tickets/${id}/ai`, { method: "POST", quiet: true });
+      }
+      S.aiBusy.delete(id); delete S.live[id];
       applyTicket(t);
       toast(`AI suggests ${t.team}`, "ok");
     } catch (e) {
-      S.aiBusy.delete(id);
-      const m = {
-        503: "AI assistant is off. Set GROQ_API_KEY on the server.",
-        429: "The AI assistant is busy (rate limit reached). Try again in a little while.",
-        502: "The AI assistant couldn't answer this time. Nothing was changed; try again.",
-        0: e.message,
-      };
-      S.aiError[id] = m[e.status] || `AI request failed: ${e.message}`;
+      S.aiBusy.delete(id); delete S.live[id];
+      if (!e.silent) {
+        const m = {
+          503: aiOffMessage(),
+          429: "The AI assistant is busy (rate limit reached). Try again in a little while.",
+          502: "The AI assistant couldn't answer this time. Nothing was changed; try again.",
+          0: e.message,
+        };
+        S.aiError[id] = e.streamDetail ? `The AI assistant couldn't finish: ${e.streamDetail.replace(/[.\s]+$/, "")}. Nothing was changed.`
+          : m[e.status] || `AI request failed: ${e.message}`;
+      }
       if (S.ticket && S.ticket.id === id) renderDetail();
     }
   }
@@ -778,7 +963,7 @@
       location.hash = next && isWide() ? `#/ticket/${next.id}` : listHash();
       loadList({ quiet: true });
     } catch (e) {
-      toast(`Couldn't delete: ${e.message}`, "err", 5000);
+      if (!e.silent) toast(`Couldn't delete: ${e.message}`, "err", 5000);
     }
   }
 
@@ -804,6 +989,7 @@
     const cut = text.indexOf(" . ");
     $("nSubject").value = cut > 0 && cut < 200 ? text.slice(0, cut) : "";
     $("nBody").value = cut > 0 && cut < 200 ? text.slice(cut + 3) : text;
+    $("newErr").hidden = true;
   }
   async function submitNew(ev) {
     ev.preventDefault();
@@ -982,6 +1168,9 @@
             el("span", { class: "bar-track", role: "img", "aria-label": `${b.lbl}: ${pct(b.v)}` }, el("i", { style: `width:${(b.v / maxV) * 100}%` })),
             el("span", { class: "bar-val" }, pct(b.v))))) : null),
       el("section", null,
+        el("h2", null, "Live usage"),
+        el("div", { id: "statsBox" }, el("p", { class: "hint" }, "Loading…"))),
+      el("section", null,
         el("h2", null, "Details"),
         el("dl", { class: "info-list" },
           el("dt", null, "AI assistant"),
@@ -999,6 +1188,196 @@
         el("div", { class: "shortcuts" },
           [["j / ↓", "Next ticket"], ["k / ↑", "Previous ticket"], ["Enter", "Open ticket"], ["c", "New ticket"], ["/", "Search"], ["Esc", "Close dialog"]]
             .map(([k, d]) => el("div", null, el("kbd", null, k), d))))));
+    loadStats();
+  }
+
+  async function loadStats() {
+    let st = null, err = null;
+    try { st = await api("/api/stats"); } catch (e) { err = e; }
+    const box = $("statsBox");
+    if (!box || S.route.name !== "about") return;
+    if (err) { if (!err.silent) box.replaceChildren(el("p", { class: "hint" }, `Usage numbers aren't available right now (${err.message}).`)); return; }
+    const ai = (st && st.ai) || {};
+    const tk = (st && st.tickets) || {};
+    const num = (v) => typeof v === "number" && isFinite(v);
+    const secs = (ms) => (num(ms) ? `${(ms / 1000).toFixed(1)} s` : "–");
+    const tile = (big, lbl, sub) => el("div", { class: "kpi" }, el("div", { class: "big" }, big), el("div", { class: "lbl" }, lbl), el("div", { class: "sub" }, sub));
+    const runs = num(ai.runs) ? ai.runs : 0;
+    box.replaceChildren(
+      el("div", { class: "kpis stats" },
+        tile(fmtInt(runs), "AI runs", num(tk.all) ? `Across ${fmtInt(tk.all)} tickets` : "Tickets the AI team worked on"),
+        tile(secs(ai.p50_latency_ms), "Median time", num(ai.p95_latency_ms) ? `p95 ${secs(ai.p95_latency_ms)}` : "p95 –"),
+        tile(num(ai.avg_llm_calls) ? ai.avg_llm_calls.toFixed(1) : "–", "Model calls per run", "Average"),
+        tile(num(ai.avg_tokens) ? fmtInt(Math.round(ai.avg_tokens)) : "–", "Tokens per run", num(ai.total_tokens) ? `${fmtInt(ai.total_tokens)} in total` : "Average"),
+        tile(num(ai.approval_rate) ? pct(ai.approval_rate) : "–", "Reviewer approval", num(ai.revision_rate) ? `${pct(ai.revision_rate)} needed a revision` : "Approved on the first pass")),
+      runs ? null : el("p", { class: "hint", style: "margin-top:8px" }, "No AI runs yet. Ask the AI on a ticket that needs review to see numbers here."));
+  }
+
+  // ---------------------------------------------------------------- team (admin)
+  async function renderTeam() {
+    const pane = $("teamPane");
+    const listBox = el("div", { class: "table-wrap card-like" }, el("p", { class: "hint pad" }, "Loading…"));
+    const err = el("p", { class: "form-error", role: "alert", hidden: true });
+    const f = {
+      email: el("input", { id: "uEmail", type: "email", autocomplete: "off", maxlength: "200", required: true }),
+      name: el("input", { id: "uName", type: "text", autocomplete: "off", maxlength: "100", required: true }),
+      role: el("select", { id: "uRole" }, ["agent", "viewer", "admin"].map((r) => el("option", { value: r }, cap(r)))),
+      pw: el("input", { id: "uPw", type: "password", autocomplete: "new-password", maxlength: "200", required: true }),
+    };
+    const submit = el("button", { type: "submit", class: "btn primary" }, "Add user");
+    const form = el("form", { class: "card add-user", novalidate: true },
+      el("div", { class: "card-head" }, el("h3", null, "Add user")),
+      el("div", { class: "card-body" },
+        el("div", { class: "user-grid" },
+          el("div", { class: "field" }, el("label", { for: "uEmail" }, "Email"), f.email),
+          el("div", { class: "field" }, el("label", { for: "uName" }, "Name"), f.name),
+          el("div", { class: "field" }, el("label", { for: "uRole" }, "Role"), f.role),
+          el("div", { class: "field" }, el("label", { for: "uPw" }, "Password"), f.pw)),
+        el("p", { class: "hint" }, "Passwords need at least 8 characters. Share the password with the person yourself."),
+        err,
+        el("div", null, submit)));
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      err.hidden = true;
+      const body = { email: f.email.value.trim(), name: f.name.value.trim(), role: f.role.value, password: f.pw.value };
+      if (!body.email || !body.name) { err.textContent = "Enter an email and a name."; err.hidden = false; return; }
+      if (body.password.length < 8) { err.textContent = "The password needs at least 8 characters."; err.hidden = false; return; }
+      submit.disabled = true;
+      try {
+        const u = await api("/api/users", { method: "POST", body, quiet: true });
+        toast(`Added ${u.name || body.name}`);
+        form.reset();
+        fillUsers(listBox);
+      } catch (e) {
+        if (!e.silent) { err.textContent = e.status === 409 ? "A user with that email already exists." : e.message; err.hidden = false; }
+      } finally { submit.disabled = false; }
+    });
+    pane.replaceChildren(el("div", { class: "about" },
+      el("div", null, el("h1", null, "Team"), el("p", { class: "lede" }, "People who can sign in to Triage Desk. Admins manage everything, agents work tickets, viewers can only look.")),
+      el("section", null, el("h2", null, "Users"), listBox),
+      form));
+    fillUsers(listBox);
+  }
+  async function fillUsers(box) {
+    let users;
+    try { users = await api("/api/users"); }
+    catch (e) { if (!e.silent) box.replaceChildren(el("p", { class: "hint pad" }, `Couldn't load users: ${e.message}`)); return; }
+    if (!Array.isArray(users) || !users.length) { box.replaceChildren(el("p", { class: "hint pad" }, "No users yet.")); return; }
+    box.replaceChildren(el("table", { class: "usage-table users" },
+      el("thead", null, el("tr", null, ["Name", "Email", "Role", "Added"].map((h) => el("th", null, h)))),
+      el("tbody", null, users.map((u) => el("tr", null,
+        el("td", null, u.name || "–"), el("td", { class: "em" }, u.email || ""),
+        el("td", null, el("span", { class: `role-chip ${u.role}` }, cap(u.role))),
+        el("td", null, el("time", { datetime: u.created_at, title: fullTime(u.created_at) }, relTime(u.created_at))))))));
+  }
+
+  // ---------------------------------------------------------------- auth
+  let pollTimer = null;
+  function setBusy(btn, on, label) {
+    btn.disabled = on;
+    if (on) btn.replaceChildren(el("span", { class: "spinner" }), label); else btn.textContent = label;
+  }
+  async function loadAuthConfig() {
+    if (!S.authConfig) {
+      try { S.authConfig = await api("/api/auth/config", { auth: true }); } catch { S.authConfig = { demo_mode: false }; }
+    }
+    $("demoWrap").hidden = !S.authConfig.demo_mode;
+  }
+  function showLogin(message) {
+    S.user = null;
+    clearInterval(pollTimer);
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+    $("app").hidden = true;
+    $("login").hidden = false;
+    $("userBox").hidden = true;
+    const err = $("loginErr");
+    err.textContent = message || ""; err.hidden = !message;
+    $("loginSubmit").disabled = false; $("loginSubmit").textContent = "Sign in";
+    $("demoBtn").disabled = false; $("demoBtn").textContent = "Try the demo";
+    $("lPassword").value = "";
+    loadAuthConfig();
+    setTimeout(() => ($("lEmail").value ? $("lPassword") : $("lEmail")).focus(), 0);
+  }
+  function onUnauthorized() {
+    if (!S.user) return;
+    showLogin("Your session ended. Please sign in again.");
+  }
+  function resetData() {
+    S.items = []; S.counts = null; S.listLoaded = false; S.listError = null; S.ticket = null; S.ticketError = null;
+    S.cursor = -1; S.aiBusy.clear(); S.aiError = {}; S.live = {}; S.metrics = null; S.view = "needs_review";
+  }
+  function applyRole() {
+    const u = S.user;
+    $("userBox").hidden = false;
+    $("userName").textContent = u.name || u.email || "";
+    $("userName").title = u.email || "";
+    const chip = $("userRole");
+    chip.textContent = cap(u.role);
+    chip.className = `role-chip ${u.role}`;
+    $("newBtn").hidden = !canWrite();
+    $("importGroup").hidden = !isAdmin();
+    $("teamNav").hidden = !isAdmin();
+  }
+  async function enterApp(user) {
+    resetData();
+    S.user = user;
+    $("login").hidden = true;
+    $("app").hidden = false;
+    $("loginErr").hidden = true;
+    applyRole();
+    const r = parseHash();
+    if (r.name === "list") S.view = r.view;
+    else if (r.name === "ticket") S.view = "all";
+    clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (!S.user || document.hidden || S.route.name === "about" || S.route.name === "team") return;
+      loadList({ quiet: true });
+    }, 30000);
+    await Promise.all([loadTeams(), loadHealth()]);
+    await onRoute();
+  }
+  async function submitLogin(ev) {
+    ev.preventDefault();
+    const email = $("lEmail").value.trim(), password = $("lPassword").value;
+    const err = $("loginErr"), btn = $("loginSubmit");
+    if (!email || !password) { err.textContent = "Enter your email and password."; err.hidden = false; return; }
+    err.hidden = true;
+    setBusy(btn, true, "Signing in…");
+    try {
+      const r = await api("/api/auth/login", { method: "POST", body: { email, password }, auth: true });
+      $("lPassword").value = "";
+      await enterApp(r.user);
+    } catch (e) {
+      err.textContent = e.status === 429 ? "Too many failed attempts. Wait a few minutes and try again." : e.message;
+      err.hidden = false;
+      setBusy(btn, false, "Sign in");
+    }
+  }
+  async function tryDemo() {
+    const err = $("loginErr"), btn = $("demoBtn");
+    err.hidden = true;
+    setBusy(btn, true, "Opening demo…");
+    try {
+      const r = await api("/api/auth/demo", { method: "POST", auth: true });
+      await enterApp(r.user);
+    } catch (e) {
+      err.textContent = e.message; err.hidden = false;
+      setBusy(btn, false, "Try the demo");
+    }
+  }
+  async function signOut() {
+    try { await api("/api/auth/logout", { method: "POST", auth: true }); } catch { /* sign out locally anyway */ }
+    history.replaceState(null, "", "#/needs_review");
+    $("lEmail").value = "";
+    showLogin("");
+  }
+  async function boot() {
+    try {
+      const r = await api("/api/auth/me", { auth: true });
+      await enterApp(r.user);
+    } catch (e) {
+      showLogin(e.status === 401 ? "" : e.message);
+    }
   }
 
   // ---------------------------------------------------------------- keyboard
@@ -1007,13 +1386,13 @@
     return t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
   }
   function moveCursor(delta) {
-    if (!S.items.length || S.route.name === "about") return;
+    if (!S.items.length || S.route.name === "about" || S.route.name === "team") return;
     let cur = S.cursor;
     if (cur < 0 && S.route.name === "ticket") cur = S.items.findIndex((x) => x.id === S.route.id);
     cur = cur < 0 ? (delta > 0 ? 0 : S.items.length - 1) : Math.max(0, Math.min(S.items.length - 1, cur + delta));
     S.cursor = cur;
     const t = S.items[cur];
-    if (isWide() && S.route.name !== "about") {
+    if (isWide()) {
       history.replaceState(null, "", `#/ticket/${t.id}`);
       onRoute();
     } else renderList();
@@ -1022,6 +1401,7 @@
   }
   document.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!S.user) return;
     if (document.querySelector("dialog[open]")) return; // native dialog handles Esc
     if (e.key === "Escape" && $("app").classList.contains("nav-open")) { closeNav(); return; }
     if (e.key === "Escape" && e.target === $("q")) { $("q").blur(); return; }
@@ -1035,7 +1415,7 @@
         if (t) { e.preventDefault(); location.hash = `#/ticket/${t.id}`; }
         break;
       }
-      case "c": e.preventDefault(); openNew(); break;
+      case "c": e.preventDefault(); if (canWrite()) openNew(); break;
       case "/": e.preventDefault(); $("q").focus(); $("q").select(); break;
       case "Escape":
         if (S.route.name === "ticket" && !isWide()) location.hash = listHash();
@@ -1046,6 +1426,9 @@
   // ---------------------------------------------------------------- wiring
   function wire() {
     window.addEventListener("hashchange", onRoute);
+    $("loginForm").addEventListener("submit", submitLogin);
+    $("demoBtn").addEventListener("click", tryDemo);
+    $("logoutBtn").addEventListener("click", signOut);
     $("newBtn").addEventListener("click", openNew);
     $("importBtn").addEventListener("click", openImport);
     $("refreshBtn").addEventListener("click", () => { loadList(); if (S.route.name === "ticket") loadTicket(S.route.id); });
@@ -1065,25 +1448,13 @@
       clearTimeout(qTimer);
       qTimer = setTimeout(() => {
         S.q = $("q").value.trim(); S.cursor = -1;
-        if (S.route.name === "about") location.hash = listHash(); else loadList();
+        if (S.route.name === "about" || S.route.name === "team") location.hash = listHash(); else loadList();
       }, 250);
     });
     $("searchForm").addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(qTimer); S.q = $("q").value.trim(); loadList(); });
 
-    // Keep relative times fresh and counts current.
-    setInterval(() => {
-      if (document.hidden || S.route.name === "about") return;
-      loadList({ quiet: true });
-    }, 30000);
   }
 
-  async function init() {
-    wire();
-    const r = parseHash();
-    if (r.name === "list") S.view = r.view;
-    else if (r.name === "ticket") S.view = "all";
-    await Promise.all([loadTeams(), loadHealth()]);
-    await onRoute();
-  }
-  init();
+  wire();
+  boot();
 })();

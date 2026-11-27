@@ -1,0 +1,33 @@
+[project]
+name = "triage-desk"
+version = "2.0.0"
+description = "Help-desk inbox that routes IT support tickets with ML and a LangGraph multi-agent AI team"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["data", "artifacts", "instance"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import order, bugbear, pyupgrade, simplifications
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501", "B008"]  # long lines are handled by the formatter's judgement; FastAPI uses calls in defaults
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011", "SIM117"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+files = ["api", "triage"]
+
+[tool.coverage.run]
+source = ["api", "triage"]
+omit = ["api/users.py"]
+
+[tool.coverage.report]
+show_missing = false
+skip_covered = true

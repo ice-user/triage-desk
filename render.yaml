@@ -1,6 +1,7 @@
 # One-click deploy on Render: New > Blueprint > pick this repo.
-# Tickets live in SQLite (instance/tickets.db). The free plan has no persistent disk, so the
-# inbox resets on every redeploy: fine for a demo. Add a disk and set DB_PATH to keep tickets.
+# Set DATABASE_URL to a free Neon Postgres connection string so tickets and users survive restarts.
+# Without it the app falls back to SQLite (instance/tickets.db), which resets on every redeploy
+# because the free plan has no persistent disk. DEMO_MODE adds a "Try the demo" button for visitors.
 services:
   - type: web
     name: triage-desk
@@ -12,3 +13,11 @@ services:
         sync: false          # Render asks for the value; it is never stored in the repo
       - key: AGENT_LIMIT_PER_HOUR
         value: "40"
+      - key: DEMO_MODE
+        value: "true"        # lets visitors click "Try the demo" without an account
+      - key: ADMIN_EMAIL
+        sync: false          # email of the first admin, created on startup if missing
+      - key: ADMIN_PASSWORD
+        sync: false          # password for that admin (at least 8 characters)
+      - key: DATABASE_URL
+        sync: false          # free Neon Postgres connection string; if empty, SQLite is used and resets on redeploy

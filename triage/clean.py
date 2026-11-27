@@ -46,8 +46,8 @@ def near_duplicate_groups(texts, threshold: float = 0.7, chunk: int = 2000):
     Used for two things: (1) a leakage-free train/test split, so a ticket and its
     paraphrase never sit on both sides; (2) the data-quality report.
     """
-    from scipy.sparse.csgraph import connected_components
     from scipy.sparse import vstack
+    from scipy.sparse.csgraph import connected_components
     from sklearn.feature_extraction.text import TfidfVectorizer
 
     X = TfidfVectorizer(sublinear_tf=True, min_df=2).fit_transform(texts)
@@ -70,7 +70,7 @@ def clean_export(df: pd.DataFrame, language: str = "en") -> tuple[pd.DataFrame, 
 
     df = df.dropna(subset=["body", "queue"]).copy()
     report["missing_subject"] = int(df["subject"].isna().sum())
-    df["text"] = [ticket_text(s, b) for s, b in zip(df["subject"], df["body"])]
+    df["text"] = [ticket_text(s, b) for s, b in zip(df["subject"], df["body"], strict=False)]
     df["answer"] = df["answer"].fillna("").map(lambda a: mask_pii(normalise(str(a))))
 
     before = len(df)

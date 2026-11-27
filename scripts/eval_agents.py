@@ -37,7 +37,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RETRY_BACKOFF = (20, 40)  # seconds before retry 1 and retry 2
@@ -62,9 +62,9 @@ def post(url, payload, timeout):
             body = None
         return e.code, body
     except urllib.error.URLError as e:
-        raise ServerDown(str(e.reason))
+        raise ServerDown(str(e.reason)) from e
     except (ConnectionError, TimeoutError, OSError) as e:
-        raise ServerDown(str(e))
+        raise ServerDown(str(e)) from e
 
 
 def call_agent(base, text, timeout):
@@ -74,10 +74,10 @@ def call_agent(base, text, timeout):
         status, body = post(base + "/api/agent", {"text": text}, timeout)
         if status == 200 and isinstance(body, dict) and body.get("queue"):
             return body, None
-        err = "HTTP %s %s" % (status, (json.dumps(body)[:120] if body else ""))
+        err = "HTTP {} {}".format(status, (json.dumps(body)[:120] if body else ""))
         if status in (429, 502) and attempt < len(RETRY_BACKOFF):
             wait = RETRY_BACKOFF[attempt]
-            print("    %s, waiting %ds (retry %d/2)" % (err, wait, attempt + 1))
+            print(f"    {err}, waiting {wait:d}s (retry {attempt + 1:d}/2)")
             time.sleep(wait)
             continue
         break
@@ -116,11 +116,11 @@ def main():
         with open(a.hard, encoding="utf-8") as f:
             hard = json.load(f)
     except (OSError, ValueError) as e:
-        sys.exit("Cannot load %s: %s" % (a.hard, e))
+        sys.exit(f"Cannot load {a.hard}: {e}")
     tickets = hard[: max(0, a.n)]
 
     rows, failed = [], []
-    print("Evaluating %d tickets against %s%s" % (len(tickets), base, "  [dry-run]" if a.dry_run else ""))
+    print("Evaluating {:d} tickets against {}{}".format(len(tickets), base, "  [dry-run]" if a.dry_run else ""))
     try:
         for i, tk in enumerate(tickets, 1):
             text, true_q = tk["t"], tk["q"]
@@ -128,20 +128,20 @@ def main():
             try:
                 clf = tri["fields"]["queue"]["label"]
             except Exception:
-                print("%3d  triage failed (HTTP %s), skipped" % (i, status))
-                failed.append({"i": i, "true": true_q, "error": "triage HTTP %s" % status})
+                print(f"{i:3d}  triage failed (HTTP {status}), skipped")
+                failed.append({"i": i, "true": true_q, "error": f"triage HTTP {status}"})
                 continue
             row = {"i": i, "true": true_q, "true_priority": tk.get("p"), "clf": clf,
                    "clf_ok": clf == true_q}
             if a.dry_run:
-                print("%3d  true=%-28s clf=%-28s %s" % (i, true_q, clf, "✓" if row["clf_ok"] else "✗"))
+                print("{:3d}  true={:<28} clf={:<28} {}".format(i, true_q, clf, "✓" if row["clf_ok"] else "✗"))
                 rows.append(row)
                 continue
             if i > 1:
                 time.sleep(a.delay)
             ag, err = call_agent(base, text, a.timeout)
             if ag is None:
-                print("%3d  true=%-28s clf=%-28s AI FAILED (%s)" % (i, true_q, clf, err))
+                print(f"{i:3d}  true={true_q:<28} clf={clf:<28} AI FAILED ({err})")
                 failed.append({"i": i, "true": true_q, "error": err})
                 continue
             rev = ag.get("review") if isinstance(ag.get("review"), dict) else None
@@ -153,11 +153,11 @@ def main():
                 "issue": rev.get("issue") if rev else None,
                 "latency_ms": ag.get("latency_ms"),
             })
-            print("%3d  true=%-28s clf=%-28s ai=%-28s %s" % (
+            print("{:3d}  true={:<28} clf={:<28} ai={:<28} {}".format(
                 i, true_q, clf, ag["queue"], "✓" if row["ai_ok"] else "✗"))
             rows.append(row)
     except ServerDown as e:
-        sys.exit("\nCannot reach server at %s (%s). Is it running?" % (base, e))
+        sys.exit(f"\nCannot reach server at {base} ({e}). Is it running?")
     except KeyboardInterrupt:
         print("\nInterrupted, summarising what we have.")
 
@@ -169,7 +169,7 @@ def main():
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump({"url": base, "dry_run": a.dry_run, "summary": summary,
                    "tickets": rows, "failed": failed}, f, indent=2, ensure_ascii=False)
-    print("\nSaved %s" % a.out)
+    print(f"\nSaved {a.out}")
 
 
 def summarise(rows, failed, requested, dry):
@@ -226,31 +226,31 @@ def print_report(s, dry):
     print("\n" + "=" * 60)
     print("RESULTS (hard tickets)")
     print("=" * 60)
-    print("Evaluated: %d   Failed: %d   (requested %d)" % (n, s["failed"], s["requested"]))
-    print("Classifier queue accuracy: %d/%d  %s" % (s["classifier_correct"], n, pct(s["classifier_correct"], n)))
+    print("Evaluated: {:d}   Failed: {:d}   (requested {:d})".format(n, s["failed"], s["requested"]))
+    print("Classifier queue accuracy: {:d}/{:d}  {}".format(s["classifier_correct"], n, pct(s["classifier_correct"], n)))
     if not dry:
-        print("AI team queue accuracy:    %d/%d  %s" % (s["ai_correct"], n, pct(s["ai_correct"], n)))
+        print("AI team queue accuracy:    {:d}/{:d}  {}".format(s["ai_correct"], n, pct(s["ai_correct"], n)))
         p = s["priority"]
-        print("AI priority accuracy:      %d/%d  %s" % (p["correct"], p["n"], pct(p["correct"], p["n"])))
+        print("AI priority accuracy:      {:d}/{:d}  {}".format(p["correct"], p["n"], pct(p["correct"], p["n"])))
         ag, d = s["agreement"], s["disagreement"]
-        print("AI agreed with classifier: %d/%d  %s" % (ag["agreed"], n, pct(ag["agreed"], n)))
-        print("When they disagreed (%d): AI right %d, classifier right %d, both wrong %d" % (
+        print("AI agreed with classifier: {:d}/{:d}  {}".format(ag["agreed"], n, pct(ag["agreed"], n)))
+        print("When they disagreed ({:d}): AI right {:d}, classifier right {:d}, both wrong {:d}".format(
             d["n"], d["ai_right"], d["classifier_right"], d["both_wrong"]))
         if "reviewer" in s:
             r = s["reviewer"]
-            print("Reviewer: approval %s, revision rate %s" % (
+            print("Reviewer: approval {}, revision rate {}".format(
                 pct(r["approved"], r["n"]).strip(), pct(r["revised"], r["n"]).strip()))
-            print("  AI accuracy when approved: %s   when not approved: %s (n=%d)" % (
+            print("  AI accuracy when approved: {}   when not approved: {} (n={:d})".format(
                 r["accuracy_when_approved"], r["accuracy_when_not_approved"], r["n_not_approved"]))
         else:
             print("Reviewer: no review data in responses")
-        l = s["latency_ms"]
-        print("Latency ms: avg %s, p90 %s (n=%d)   avg llm_calls: %s" % (
-            l["avg"], l["p90"], l["n"], s["avg_llm_calls"]))
+        lat = s["latency_ms"]
+        print("Latency ms: avg {}, p90 {} (n={:d})   avg llm_calls: {}".format(
+            lat["avg"], lat["p90"], lat["n"], s["avg_llm_calls"]))
     print("\nPer true team:")
-    print("  %-30s %5s %11s %11s" % ("team", "count", "classifier", "AI"))
+    print("  {:<30} {:>5} {:>11} {:>11}".format("team", "count", "classifier", "AI"))
     for t, b in s["per_team"].items():
-        print("  %-30s %5d %11d %11s" % (t, b["count"], b["clf_correct"], "-" if dry else b["ai_correct"]))
+        print("  {:<30} {:5d} {:11d} {:>11}".format(t, b["count"], b["clf_correct"], "-" if dry else b["ai_correct"]))
 
 
 if __name__ == "__main__":

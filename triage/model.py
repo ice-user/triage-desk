@@ -6,6 +6,7 @@ FastAPI service *and* in the browser demo, and so every prediction is explainabl
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -52,7 +53,7 @@ class TriageModel:
 
     def predict(self, text: str) -> dict:
         X = self.vectorizer.transform([text])
-        out = {}
+        out: dict[str, Any] = {}
         for f, clf in self.classifiers.items():
             p = clf.predict_proba(X)[0]
             order = np.argsort(p)[::-1]

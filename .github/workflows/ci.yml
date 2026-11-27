@@ -8,6 +8,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: "3.12", cache: pip }
       - run: pip install -r requirements.txt
+      - run: pip install -r requirements-dev.txt
       - name: Train and evaluate
         run: python -m triage.train
       - name: Regression gate on routing quality
@@ -20,5 +21,10 @@ jobs:
           assert m["group_split"]["queue"]["model"]["accuracy"] > m["group_split"]["queue"]["keyword_rules_baseline"]["accuracy"]
           print("quality gate passed:", p["auto_routed_share"], p["auto_routed_accuracy"])
           EOF
-      - run: pytest -q
+      - name: Lint
+        run: ruff check .
+      - name: Type check
+        run: mypy
+      - name: Tests with coverage gate
+        run: pytest -q --cov --cov-report=term --cov-fail-under=80
       - run: docker build -t triage-desk .

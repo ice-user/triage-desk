@@ -38,9 +38,12 @@ import json
 import operator
 import os
 import re
-from typing import Annotated, Callable, TypedDict
+import time
+from collections.abc import Callable, Iterator
+from typing import Annotated, Any, TypedDict, cast
 
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
@@ -110,9 +113,12 @@ def enabled() -> bool:
 def make_llm():
     """LangChain chat model for any OpenAI-compatible server (Groq by default)."""
     from langchain_openai import ChatOpenAI
-    extra = {"extra_body": {"reasoning_effort": "low"}} if "gpt-oss" in model_name() else {}
+    extra: dict[str, Any] = {"extra_body": {"reasoning_effort": "low"}} if "gpt-oss" in model_name() else {}
     # Local servers such as Ollama ignore the key, but the client insists on one being present.
-    return ChatOpenAI(model=model_name(), base_url=base_url(), api_key=os.getenv("GROQ_API_KEY") or "not-needed",
+    # The ignores below: langchain_openai accepts max_tokens and a plain-str api_key via pydantic aliases the stubs lack.
+    return ChatOpenAI(  # type: ignore[call-arg]
+                      model=model_name(), base_url=base_url(),
+                      api_key=os.getenv("GROQ_API_KEY") or "not-needed",  # type: ignore[arg-type]
                       temperature=0, max_tokens=2000, timeout=30, max_retries=1, **extra)
 
 
@@ -120,7 +126,7 @@ def make_llm():
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S | re.I)
 
 
-def parse_decision(raw: str) -> dict:
+def parse_decision(raw: str | None) -> dict:
     """Pull the first JSON object out of a reply that may have code fences or extra prose around it."""
     raw = (raw or "").strip()
     candidates = [m.group(1) for m in _FENCE.finditer(raw)] + [raw]
@@ -155,6 +161,29 @@ def _content_text(content) -> str:
     return "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content or [])
 
 
+# --- usage tracking ----------------------------------------------------------
+class UsageMeter:
+    """Accumulates model calls, tokens and wall time per agent (from AIMessage.usage_metadata)."""
+
+    def __init__(self):
+        self.by_agent: dict[str, dict] = {}
+
+    def record(self, agent: str, msg, ms: float) -> None:
+        u = self.by_agent.setdefault(agent, {"llm_calls": 0, "input_tokens": 0, "output_tokens": 0, "llm_ms": 0.0})
+        meta = getattr(msg, "usage_metadata", None) or {}
+        u["llm_calls"] += 1
+        u["input_tokens"] += int(meta.get("input_tokens") or 0)
+        u["output_tokens"] += int(meta.get("output_tokens") or 0)
+        u["llm_ms"] += ms
+
+    def summary(self) -> dict:
+        agents = {k: {**v, "llm_ms": round(v["llm_ms"], 1)} for k, v in self.by_agent.items()}
+        inp = sum(v["input_tokens"] for v in agents.values())
+        out = sum(v["output_tokens"] for v in agents.values())
+        return {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out,
+                "llm_ms": round(sum(v["llm_ms"] for v in self.by_agent.values()), 1), "by_agent": agents}
+
+
 # --- one specialist: a small tool-calling graph ------------------------------
 class SpecialistState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
@@ -164,8 +193,10 @@ class SpecialistState(TypedDict):
 
 
 def build_specialist(llm, tools: list[dict], submit: str, run_tool: Callable[[str, dict], tuple[str, dict | None]],
-                     validate: Callable[[dict], dict], max_turns: int):
-    """Compile a tool-calling agent that must finish by calling `submit` with arguments `validate` accepts."""
+                     validate: Callable[[dict], dict], max_turns: int, meter: UsageMeter | None = None,
+                     agent_name: str = "agent"):
+    """Compile a tool-calling agent that must finish by calling `submit` with arguments `validate` accepts.
+    Tool runs are announced as {"type": "tool", ...} custom stream events; model calls are timed into `meter`."""
     names = [t["function"]["name"] for t in tools]
     nudge = f"Only these tools exist: {', '.join(names)}. Call {submit} with your answer."
 
@@ -173,9 +204,14 @@ def build_specialist(llm, tools: list[dict], submit: str, run_tool: Callable[[st
         turns = state["turns"]
         last = turns >= max_turns - 1
         bound = llm.bind_tools(tools, tool_choice=submit if last else "auto")
+        started = time.perf_counter()
         try:
             msg = bound.invoke(state["messages"])
+            if meter is not None:
+                meter.record(agent_name, msg, (time.perf_counter() - started) * 1000)
         except Exception as exc:
+            if meter is not None:
+                meter.record(agent_name, None, (time.perf_counter() - started) * 1000)
             # The model called a tool that doesn't exist and the API rejected it: nudge and retry.
             if "tool call validation failed" in str(exc).lower() and not last:
                 return {"messages": [HumanMessage(nudge)], "turns": turns + 1}
@@ -192,20 +228,21 @@ def build_specialist(llm, tools: list[dict], submit: str, run_tool: Callable[[st
         return "tools"
 
     def tools_node(state: SpecialistState) -> dict:
-        msg: AIMessage = state["messages"][-1]
+        msg = cast(AIMessage, state["messages"][-1])
         replies, trace = [], []
         for tc in msg.tool_calls:
             if tc["name"] in names and tc["name"] != submit:
                 content, entry = run_tool(tc["name"], tc.get("args") or {})
                 if entry:
                     trace.append(entry)
+                    get_stream_writer()({"type": "tool", **entry})
             else:
                 content = json.dumps({"error": f"unknown tool {tc['name']}; use {submit} to answer"})
             replies.append(ToolMessage(content=content, tool_call_id=tc["id"]))
         return {"messages": replies, "trace": trace}
 
     def decide_node(state: SpecialistState) -> dict:
-        msg: AIMessage = state["messages"][-1]
+        msg = cast(AIMessage, state["messages"][-1])
         call = next((tc for tc in msg.tool_calls if tc["name"] == submit), None)
         try:
             if call is not None:
@@ -219,7 +256,7 @@ def build_specialist(llm, tools: list[dict], submit: str, run_tool: Callable[[st
                 raise
             # Self-correction: tell the model what was wrong and let it try again.
             feedback = f"Rejected: {exc}. Call {submit} again with a corrected answer."
-            replies = [ToolMessage(content=feedback if tc is call else "Not run.", tool_call_id=tc["id"])
+            replies: list[BaseMessage] = [ToolMessage(content=feedback if tc is call else "Not run.", tool_call_id=tc["id"])
                        for tc in msg.tool_calls] or [HumanMessage(feedback)]
             return {"messages": replies, "result": None}
         return {"result": result}
@@ -236,9 +273,18 @@ def build_specialist(llm, tools: list[dict], submit: str, run_tool: Callable[[st
 
 
 def _run_specialist(graph, system: str, user: str, max_turns: int) -> tuple[dict, list[dict], int]:
-    state = graph.invoke({"messages": [SystemMessage(system), HumanMessage(user)], "trace": [], "turns": 0,
-                          "result": None}, {"recursion_limit": 4 * max_turns + 5})
-    if state.get("result") is None:
+    # The specialist is a nested graph; its custom events don't reach the caller's stream on their own,
+    # so run it with stream_mode custom+values and re-emit the custom ones through the parent's writer.
+    writer = get_stream_writer()
+    state = None
+    for mode, chunk in graph.stream({"messages": [SystemMessage(system), HumanMessage(user)], "trace": [], "turns": 0,
+                                     "result": None}, {"recursion_limit": 4 * max_turns + 5},
+                                    stream_mode=["custom", "values"]):
+        if mode == "custom":
+            writer(chunk)
+        else:
+            state = chunk
+    if state is None or state.get("result") is None:
         raise RuntimeError("agent did not finish within its turn limit")
     return state["result"], state["trace"], state["turns"]
 
@@ -256,7 +302,8 @@ class TeamState(TypedDict):
     llm_calls: Annotated[int, operator.add]
 
 
-def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], search_fn, max_turns: int = 4):
+def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], search_fn, max_turns: int = 4,
+                     meter: UsageMeter | None = None):
     """Compile the supervisor graph for one ticket."""
     queue_list = ", ".join(queues)
 
@@ -275,9 +322,10 @@ def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], 
                 "reason": str(raw.get("reason") or "").strip()}
 
     dispatcher = build_specialist(llm, [SEARCH_TOOL, DISPATCH_TOOL], "submit_decision", dispatcher_tool,
-                                  validate_decision, max_turns)
+                                  validate_decision, max_turns, meter, "dispatcher")
 
     def dispatcher_node(state: TeamState) -> dict:
+        get_stream_writer()({"type": "thinking", "agent": "dispatcher"})
         user = f"Ticket:\n{text}\n\nClassifier's top guesses: {json.dumps(candidates)}"
         fb = state["feedback"].get("dispatcher")
         if fb:
@@ -289,7 +337,9 @@ def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], 
 
     # writer -------------------------------------------------------------------
     def writer_node(state: TeamState) -> dict:
-        team = state["decision"]["queue"]
+        get_stream_writer()({"type": "thinking", "agent": "writer"})
+        decision = cast(dict, state["decision"])
+        team = decision["queue"]
         found = {"n": 0}
 
         def writer_tool(name: str, args: dict):
@@ -307,8 +357,8 @@ def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], 
                 raise ValueError("the reply is empty or too short")
             return {"draft_reply": reply}
 
-        writer = build_specialist(llm, [PAST_REPLIES_TOOL, REPLY_TOOL], "submit_reply", writer_tool, validate_reply, 3)
-        user = f"Ticket:\n{text}\n\nAssigned team: {team} (priority {state['decision']['priority']})."
+        writer = build_specialist(llm, [PAST_REPLIES_TOOL, REPLY_TOOL], "submit_reply", writer_tool, validate_reply, 3, meter, "writer")
+        user = f"Ticket:\n{text}\n\nAssigned team: {team} (priority {decision['priority']})."
         fb = state["feedback"].get("writer")
         if fb:
             user += f"\n\nA reviewer rejected the previous reply: {fb}\nPrevious reply: {state['feedback'].get('previous')}"
@@ -332,10 +382,12 @@ def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], 
             raise ValueError('when not approved, issue must be "routing" or "reply"')
         return {"approved": approved, "issue": issue, "feedback": str(raw.get("feedback") or "").strip()}
 
-    reviewer = build_specialist(llm, [REVIEW_TOOL], "submit_review", lambda n, a: ("", None), validate_review, 2)
+    reviewer = build_specialist(llm, [REVIEW_TOOL], "submit_review", lambda n, a: ("", None), validate_review, 2,
+                                meter, "reviewer")
 
     def reviewer_node(state: TeamState) -> dict:
-        d = state["decision"]
+        get_stream_writer()({"type": "thinking", "agent": "reviewer"})
+        d = cast(dict, state["decision"])
         seen = [q for e in state["trace"] if e.get("tool") == "search_similar_tickets" for q in e.get("queues", [])]
         user = (f"Ticket:\n{text}\n\nChosen queue: {d['queue']} (priority {d['priority']})\n"
                 f"Dispatcher's reason: {d['reason']}\nQueues of similar past tickets: {', '.join(seen) or 'none'}\n\n"
@@ -385,14 +437,37 @@ def build_team_graph(llm, text: str, candidates: list[dict], queues: list[str], 
     return graph.compile()
 
 
+def run_agent_stream(text: str, candidates: list[dict], queues: list[str], search_fn, client=None,
+                     max_turns: int = 4) -> Iterator[dict]:
+    """Run the agent team and yield events as the work happens: thinking, tool and step dicts, then
+    {"type": "result", "result": ...} last. Errors propagate as exceptions."""
+    llm = client if client is not None else make_llm()
+    meter = UsageMeter()
+    graph = build_team_graph(llm, text, candidates, queues, search_fn, max_turns, meter)
+    state: Any = None
+    for mode, chunk in graph.stream({"decision": None, "reply": None, "review": None, "feedback": {}, "revisions": 0,
+                                     "next": "", "trace": [], "agents": [], "llm_calls": 0}, {"recursion_limit": 40},
+                                    stream_mode=["updates", "custom", "values"]):
+        if mode == "custom":
+            yield chunk
+        elif mode == "updates":
+            for update in chunk.values():
+                for step in (update or {}).get("agents") or []:
+                    yield {"type": "step", **step}
+        else:
+            state = chunk
+    decision = state["decision"]
+    yield {"type": "result", "result": {
+        **decision, "draft_reply": state["reply"], "trace": state["trace"], "tool_calls": len(state["trace"]),
+        "llm_calls": state["llm_calls"], "steps": state["llm_calls"], "revisions": state["revisions"],
+        "review": state["review"], "agents": state["agents"], "usage": meter.summary()}}
+
+
 def run_agent(text: str, candidates: list[dict], queues: list[str], search_fn, client=None, max_turns: int = 4) -> dict:
     """Route one ticket with the agent team. `client` is a LangChain chat model (tests pass a fake);
     default is make_llm(). `max_turns` caps the dispatcher's model calls."""
-    llm = client if client is not None else make_llm()
-    graph = build_team_graph(llm, text, candidates, queues, search_fn, max_turns)
-    state = graph.invoke({"decision": None, "reply": None, "review": None, "feedback": {}, "revisions": 0,
-                          "next": "", "trace": [], "agents": [], "llm_calls": 0}, {"recursion_limit": 40})
-    decision = state["decision"]
-    return {**decision, "draft_reply": state["reply"], "trace": state["trace"], "tool_calls": len(state["trace"]),
-            "llm_calls": state["llm_calls"], "steps": state["llm_calls"], "revisions": state["revisions"],
-            "review": state["review"], "agents": state["agents"]}
+    result: Any = None
+    for event in run_agent_stream(text, candidates, queues, search_fn, client, max_turns):
+        if event["type"] == "result":
+            result = event["result"]
+    return result

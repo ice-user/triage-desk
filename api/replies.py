@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 
 _I = re.I
 
@@ -36,7 +37,7 @@ _GREETING = re.compile(rf"^\s*(?:dear|hello|hi|hey|greetings?|respected|to)\s+{N
 _SIGNOFF_LINE = re.compile(rf"^\s*(?:{NAME}|{COMPANY}|{PHONE}|{EMAIL})(?:\s*,?\s*(?:{NAME}|{COMPANY}))*\s*[,.]?\s*$", _I)
 _LEFTOVER = re.compile(r"<[a-z_]{2,20}>|\[[^\]\n]{1,40}\]|\{\"?[a-z_]{2,20}\}", _I)
 
-_RULES: list[tuple[re.Pattern, str]] = [
+_RULES: list[tuple[re.Pattern, str | Callable[[re.Match], str]]] = [
     # "Best regards, [Your Name]" -> the sign-off on its own line; the agent adds their name.
     (re.compile(rf"\s*\b(best regards|kind regards|warm regards|regards|sincerely|best wishes)\s*,?(?:\s*{NAME}|\s*{COMPANY})+\s*[.,]?\s*$", _I),
      lambda m: "\n\n" + m.group(1)[0].upper() + m.group(1)[1:] + ","),
@@ -104,14 +105,16 @@ def _unwrap_json(text: str) -> str:
 
 _BARE_NAME = re.compile(r"""^\s*['"]?name['"]?\s*[,:]?\s+""", re.I)
 _THIRD_PERSON = {"apologizes": "apologize", "apologises": "apologise", "appreciates": "appreciate",
-                 "regrets": "regret", "acknowledges": "acknowledge", "understands": "understand"}
+                 "regrets": "regret", "acknowledges": "acknowledge", "understands": "understand",
+                 "is": "are", "has": "have", "will": "will", "would": "would"}
 
 
 def clean_reply(text: str | None) -> str:
     """Remove or neutralise template placeholders so the draft reads like a normal reply."""
     if not text:
         return ""
-    text = _unwrap_json(str(text)).replace("\\n", "\n").replace("\r\n", "\n").strip()
+    # Some dataset answers carry escaped quotes (\"Name\") left over from JSON export.
+    text = _unwrap_json(str(text)).replace("\\n", "\n").replace('\\"', '"').replace("\r\n", "\n").strip()
 
     greeted = bool(_GREETING.match(text))
     text = _GREETING.sub("", text, count=1)

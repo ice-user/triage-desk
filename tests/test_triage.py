@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -47,8 +46,14 @@ def test_near_duplicates_grouped():
 # --- API ---------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def client():
+    """Signed in as an agent (every /api call except health, metrics, teams and samples needs a login)."""
+    from api import auth
     from api.main import app
-    return TestClient(app)
+    c = TestClient(app)
+    auth.create_user("triage-tests@example.com", "Test Agent", "test-password-1", "agent")
+    r = c.post("/api/auth/login", json={"email": "triage-tests@example.com", "password": "test-password-1"})
+    assert r.status_code == 200, r.text
+    return c
 
 
 def test_health(client):
@@ -107,8 +112,10 @@ def test_agent_endpoint_and_rate_limit(client, monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "test")
     monkeypatch.setattr(m, "AGENT_LIMIT_PER_HOUR", 2)
     m._calls.clear()
-    fake = lambda text, cands, queues, search: {"queue": "IT Support", "priority": "high", "reason": "r",
-                                                "draft_reply": "d", "trace": [], "tool_calls": 1}
+    def fake(text, cands, queues, search):
+        return {"queue": "IT Support", "priority": "high", "reason": "r",
+                "draft_reply": "d", "trace": [], "tool_calls": 1}
+
     monkeypatch.setattr(m.agent, "run_agent", fake)
     for _ in range(2):
         r = client.post("/api/agent", json={"text": "VPN drops every ten minutes"})
@@ -117,7 +124,7 @@ def test_agent_endpoint_and_rate_limit(client, monkeypatch):
 
 
 # --- LLM agent team (mocked: no API key needed) ------------------------------
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
 
 
 def _call(name, args, id="s1"):

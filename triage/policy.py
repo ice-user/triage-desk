@@ -8,7 +8,6 @@ Cheap steps first; the expensive LLM only sees the hard tail.
 """
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
 HISTORY_THRESHOLD = 0.7     # cosine similarity for "we've seen this ticket before"

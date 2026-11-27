@@ -20,6 +20,10 @@ if not exist artifacts\model.joblib if not exist artifacts\metrics.json (
   python -m triage.train
 )
 
+rem Local demo: show a "Try the demo" button on the login page so no account is needed.
+rem Remove this line (and set ADMIN_EMAIL / ADMIN_PASSWORD in .env) to require real accounts.
+if not defined DEMO_MODE set "DEMO_MODE=true"
+
 echo.
 echo Starting... the page opens in your browser in a few seconds.
 echo Keep this window open. Close it to stop the app.

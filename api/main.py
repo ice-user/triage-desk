@@ -1,6 +1,8 @@
 """Service-desk triage web app: a ticket inbox. JSON API under /api, the website at /.
 
-Tickets are triaged when they arrive and saved in SQLite (DB_PATH, default instance/tickets.db).
+Tickets are triaged when they arrive and saved with SQLAlchemy: SQLite (DB_PATH, default
+instance/tickets.db) or Postgres when DATABASE_URL is set. Everything under /api needs a signed-in
+user (see api/auth.py) except health, metrics, teams, samples and /api/auth/*.
 
     uvicorn api.main:app --port 8000          # then open http://localhost:8000
 
@@ -15,17 +17,19 @@ import os
 import random
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 import joblib
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from api import agent, store
+from api import agent, auth, store
 from api.replies import clean_reply
 from triage.clean import ticket_text
 from triage.policy import CONFIDENCE_THRESHOLD, HISTORY_THRESHOLD, route_batch, route_one
@@ -47,7 +51,19 @@ METRICS = json.loads((ARTIFACTS / "metrics.json").read_text())
 SAMPLES = json.loads((ARTIFACTS / "samples.json").read_text())
 HARD = json.loads((ARTIFACTS / "hard.json").read_text())
 
-app = FastAPI(title="Service Desk Triage Agent", version="1.2.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    store.init()
+    auth.bootstrap_admin()
+    yield
+
+
+app = FastAPI(title="Service Desk Triage Agent", version="1.3.0", lifespan=lifespan)
+
+# Role guards: viewer < agent < admin. Use as `dependencies=[as_agent]`, or `user: dict = as_agent`.
+signed_in = Depends(auth.current_user)
+as_agent = Depends(auth.require_role("agent"))
+as_admin = Depends(auth.require_role("admin"))
 
 
 class Ticket(BaseModel):
@@ -85,15 +101,83 @@ def similar(text: str, k: int = 3) -> list[dict]:
 _calls: dict[str, deque] = defaultdict(deque)
 
 
-def rate_limit(request: Request):
-    """Simple per-IP limit on LLM calls so a public demo can't exhaust the free quota."""
-    ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0].strip()
-    q, now = _calls[ip], time.time()
+def rate_limit(request: Request, user: dict | None = None):
+    """Per-user (per-IP when signed out) limit on LLM calls so a public demo can't exhaust the free quota."""
+    key = f"user:{user['id']}" if user else auth.client_ip(request)
+    q, now = _calls[key], time.time()
     while q and now - q[0] > 3600:
         q.popleft()
     if len(q) >= AGENT_LIMIT_PER_HOUR:
         raise HTTPException(429, f"Agent limit reached ({AGENT_LIMIT_PER_HOUR} calls per hour). Try again later.")
     q.append(now)
+
+
+# --- Auth ---------------------------------------------------------------------
+class Login(BaseModel):
+    email: str = Field(..., max_length=320)
+    password: str = Field(..., max_length=1000)
+
+
+class NewUser(BaseModel):
+    email: str = Field(..., max_length=320)
+    name: str = Field(..., min_length=1, max_length=200)
+    password: str = Field(..., max_length=1000)
+    role: Literal["admin", "agent", "viewer"] = "agent"
+
+
+@app.post("/api/auth/login")
+def login(body: Login, request: Request, response: Response):
+    auth.check_login_allowed(request)
+    user = store.get_user_by_email(body.email)
+    stored = user["password_hash"] if user else None
+    # Always run the (slow) hash check so an unknown email costs the same as a wrong password.
+    ok = auth.verify_password(body.password, stored or auth.DUMMY_HASH)
+    if not (ok and stored and user):
+        auth.record_login_failure(request)
+        raise HTTPException(401, "Wrong email or password")
+    auth.start_session(response, request, user)
+    return {"user": auth.public_user(user)}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    auth.end_session(response, request)
+    return {"ok": True}
+
+
+@app.post("/api/auth/demo")
+def demo_login(request: Request, response: Response):
+    if not auth.demo_mode():
+        raise HTTPException(404, "Demo mode is off")
+    user = auth.demo_user()
+    auth.start_session(response, request, user)
+    return {"user": auth.public_user(user)}
+
+
+@app.get("/api/auth/me")
+def me(user: dict = signed_in):
+    return {"user": auth.public_user(user)}
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    return {"demo_mode": auth.demo_mode()}
+
+
+@app.get("/api/users", dependencies=[as_admin])
+def list_users():
+    return [auth.public_user(u) for u in store.list_users()]
+
+
+@app.post("/api/users", status_code=201, dependencies=[as_admin])
+def add_user(u: NewUser):
+    try:
+        created = auth.create_user(u.email, u.name, u.password, u.role)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if created is None:
+        raise HTTPException(409, f"{u.email} already exists")
+    return auth.public_user(created)
 
 
 # --- API ----------------------------------------------------------------------
@@ -114,7 +198,7 @@ def samples():
     return SAMPLES
 
 
-@app.get("/api/hard")
+@app.get("/api/hard", dependencies=[as_agent])
 def hard():
     return HARD
 
@@ -126,45 +210,55 @@ def triage_ticket(subject: str | None, body: str) -> dict:
     if len(text) < 10:
         raise HTTPException(422, "Ticket text too short after cleaning")
     decision = route_one(MODEL, KB, text, history_matrix=INDEX.matrix)
-    result = {"masked_text": text, "decision": decision, "fields": analyse(text), "similar": similar(text)}
+    result: dict[str, Any] = {"masked_text": text, "decision": decision, "fields": analyse(text), "similar": similar(text)}
     result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
     log.info(json.dumps({"event": "triage", "source": decision["source"], "queue": decision["queue"],
                          "latency_ms": result["latency_ms"]}))
     return result
 
 
-@app.post("/api/triage")
+@app.post("/api/triage", dependencies=[signed_in])
 def triage(t: Ticket):
     return triage_ticket(t.subject, t.body)
 
 
-def ask_agent(text: str, fields: dict, request: Request) -> dict:
-    """Run the LLM agent on already-masked text. Raises 503 (off), 429 (rate limit) or 502 (failed)."""
+def check_agent_allowed(request: Request, user: dict | None = None) -> None:
+    """Raises 503 (agent off) or 429 (rate limit). Runs before any LLM work starts."""
     if not agent.enabled():
         raise HTTPException(503, "The LLM agent is off: set GROQ_API_KEY (or LLM_BASE_URL) on the server.")
-    rate_limit(request)
-    cands = [{"queue": r["label"], "p": round(r["confidence"], 3)} for r in fields["queue"]["ranked"][:3]]
+    rate_limit(request, user)
+
+
+def agent_candidates(fields: dict) -> list[dict]:
+    return [{"queue": r["label"], "p": round(r["confidence"], 3)} for r in fields["queue"]["ranked"][:3]]
+
+
+def _log_agent(out: dict) -> None:
+    log.info(json.dumps({"event": "agent", "queue": out.get("queue"), "tool_calls": out.get("tool_calls"),
+                         "latency_ms": out.get("latency_ms")}))
+
+
+def ask_agent(text: str, fields: dict, request: Request, user: dict | None = None) -> dict:
+    """Run the LLM agent on already-masked text. Raises 503 (off), 429 (rate limit) or 502 (failed)."""
+    check_agent_allowed(request, user)
     start = time.perf_counter()
     try:
-        out = agent.run_agent(text, cands, QUEUES, INDEX.search)
+        out = agent.run_agent(text, agent_candidates(fields), QUEUES, INDEX.search)
     except Exception as exc:  # an LLM failure must never take the app down
         log.warning("llm_agent_failed %s", exc)
-        raise HTTPException(502, f"Agent failed: {exc}")
+        raise HTTPException(502, f"Agent failed: {exc}") from exc
     out["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-    log.info(json.dumps({"event": "agent", "queue": out["queue"], "tool_calls": out["tool_calls"],
-                         "latency_ms": out["latency_ms"]}))
+    _log_agent(out)
     return out
 
 
 @app.post("/api/agent")
-def run_agent(req: AgentRequest, request: Request):
-    if not agent.enabled():
-        raise HTTPException(503, "The LLM agent is off: set GROQ_API_KEY (or LLM_BASE_URL) on the server.")
+def run_agent(req: AgentRequest, request: Request, user: dict = as_agent):
     text = ticket_text(None, req.text)
-    return ask_agent(text, analyse(text), request)
+    return ask_agent(text, analyse(text), request, user)
 
 
-@app.post("/api/triage/batch")
+@app.post("/api/triage/batch", dependencies=[signed_in])
 def triage_batch(tickets: list[Ticket]):
     if len(tickets) > 500:
         raise HTTPException(413, "max 500 tickets per batch")
@@ -193,11 +287,15 @@ def _pct(x: float | None) -> str:
     return f"{round((x or 0) * 100)}%"
 
 
-def _event(action: str, detail: str, at: str | None = None) -> dict:
-    return {"at": at or store.now(), "action": action, "detail": detail}
+def _event(action: str, detail: str, at: str | None = None, by: str | None = None) -> dict:
+    """A history entry. `by` is the person's name; system entries (auto-routing) leave it out."""
+    ev = {"at": at or store.now(), "action": action, "detail": detail}
+    if by:
+        ev["by"] = by
+    return ev
 
 
-def create_ticket(t: NewTicket, created_at: str | None = None) -> dict:
+def create_ticket(t: NewTicket, created_at: str | None = None, by: str | None = None) -> dict:
     """Triage a new ticket straight away and save it."""
     result = triage_ticket(t.subject, t.body)
     decision, fields, sims = result["decision"], result["fields"], result["similar"]
@@ -223,7 +321,8 @@ def create_ticket(t: NewTicket, created_at: str | None = None) -> dict:
         "team": team, "team_source": team_source, "confidence": confidence, "similarity": similarity,
         "type": fields["type"]["label"], "priority": fields["priority"]["label"],
         "reply": clean_reply(sims[0]["a"]) if sims else "",
-        "triage": result, "ai": None, "history": [_event("created", detail, at)],
+        "triage": result, "ai": None,
+        "history": [_event("created", "Ticket added", at, by), _event("triaged", detail, at)],
     })
 
 
@@ -239,7 +338,7 @@ def teams():
     return sorted(QUEUES)
 
 
-@app.get("/api/tickets")
+@app.get("/api/tickets", dependencies=[signed_in])
 def list_tickets(status: str | None = None, team: str | None = None, q: str | None = None, limit: int = 200):
     if status not in (None, "", "all", *store.STATUSES):
         raise HTTPException(422, f"status must be one of: all, {', '.join(store.STATUSES)}")
@@ -248,15 +347,15 @@ def list_tickets(status: str | None = None, team: str | None = None, q: str | No
 
 
 @app.post("/api/tickets", status_code=201)
-def new_ticket(t: NewTicket):
-    return create_ticket(t)
+def new_ticket(t: NewTicket, user: dict = as_agent):
+    return create_ticket(t, by=user["name"])
 
 
 @app.post("/api/tickets/bulk", status_code=201)
-def bulk_tickets(tickets: list[NewTicket]):
+def bulk_tickets(tickets: list[NewTicket], user: dict = as_admin):
     if len(tickets) > 500:
         raise HTTPException(413, "max 500 tickets per upload")
-    ids = [create_ticket(t)["id"] for t in tickets]
+    ids = [create_ticket(t, by=user["name"])["id"] for t in tickets]
     return {"created": len(ids), "ids": ids}
 
 
@@ -284,14 +383,14 @@ def _demo_pools() -> tuple[list, list]:
     if _pools is None:
         decisions = route_batch(MODEL, KB, [ticket_text(*_split_sample(s["t"])) for s in SAMPLES],
                                 history_matrix=INDEX.matrix)
-        easy = [s for s, d in zip(SAMPLES, decisions) if d["source"] != "escalate"]
-        unsure = [s for s, d in zip(SAMPLES, decisions) if d["source"] == "escalate"] + list(HARD)
+        easy = [s for s, d in zip(SAMPLES, decisions, strict=False) if d["source"] != "escalate"]
+        unsure = [s for s, d in zip(SAMPLES, decisions, strict=False) if d["source"] == "escalate"] + list(HARD)
         _pools = (easy, unsure)
     return _pools
 
 
 @app.post("/api/tickets/demo", status_code=201)
-def demo_tickets(n: int = 25):
+def demo_tickets(n: int = 25, user: dict = as_admin):
     """Seed the inbox with held-out tickets (never seen in training): easy ones and hard ones."""
     rng = random.Random()
     n = max(1, min(n, len(SAMPLES) + len(HARD)))
@@ -300,41 +399,43 @@ def demo_tickets(n: int = 25):
     picks = rng.sample(easy, n_easy) + rng.sample(unsure, min(len(unsure), n - n_easy))
     rng.shuffle(picks)
     names = rng.sample(_FIRST_NAMES, len(_FIRST_NAMES))
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     # Spread over the last few hours, oldest first, so ids and times run in the same order.
     offsets = sorted((rng.uniform(2, 6 * 60) for _ in picks), reverse=True)
     ids = []
-    for i, (sample, minutes) in enumerate(zip(picks, offsets)):
+    for i, (sample, minutes) in enumerate(zip(picks, offsets, strict=False)):
         subject, body = _split_sample(sample["t"])
         requester = f"{names[i % len(names)]} ({rng.choice(_DEPARTMENTS)})"
         at = (now - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        ids.append(create_ticket(NewTicket(subject=subject, body=body[:6000], requester=requester), at)["id"])
+        ids.append(create_ticket(NewTicket(subject=subject, body=body[:6000], requester=requester), at, user["name"])["id"])
     return {"created": len(ids), "ids": ids}
 
 
-@app.get("/api/tickets/{ticket_id}")
+@app.get("/api/tickets/{ticket_id}", dependencies=[signed_in])
 def get_ticket(ticket_id: int):
     return _get_or_404(ticket_id)
 
 
 @app.patch("/api/tickets/{ticket_id}")
-def patch_ticket(ticket_id: int, patch: TicketPatch):
+def patch_ticket(ticket_id: int, patch: TicketPatch, user: dict = as_agent):
     t = _get_or_404(ticket_id)
+    by = user["name"]
     if patch.team is not None and patch.team not in QUEUES:
         raise HTTPException(422, f"team must be one of: {', '.join(sorted(QUEUES))}")
-    changes, events = {}, []
+    changes: dict[str, Any] = {}
+    events = []
     if patch.team is not None and patch.team != t["team"]:
         changes.update(team=patch.team, team_source="human")
-        events.append(_event("team_changed", f"Team changed from {t['team']} to {patch.team}"))
+        events.append(_event("team_changed", f"Team changed from {t['team']} to {patch.team}", by=by))
     if patch.priority is not None and patch.priority != t["priority"]:
         changes["priority"] = patch.priority
-        events.append(_event("priority_changed", f"Priority changed from {t['priority']} to {patch.priority}"))
+        events.append(_event("priority_changed", f"Priority changed from {t['priority']} to {patch.priority}", by=by))
     if patch.type is not None and patch.type != t["type"]:
         changes["type"] = patch.type
-        events.append(_event("type_changed", f"Type changed from {t['type']} to {patch.type}"))
+        events.append(_event("type_changed", f"Type changed from {t['type']} to {patch.type}", by=by))
     if patch.reply is not None and patch.reply != t["reply"]:
         changes["reply"] = patch.reply
-        events.append(_event("reply_edited", "Reply edited"))
+        events.append(_event("reply_edited", "Reply edited", by=by))
     if patch.status is not None and patch.status != t["status"]:
         changes["status"] = patch.status
         if patch.status == "routed":
@@ -344,7 +445,7 @@ def patch_ticket(ticket_id: int, patch: TicketPatch):
             action, detail = "resolved", "Resolved"
         else:
             action, detail = "sent_for_review", "Sent back for review"
-        events.append(_event(action, detail))
+        events.append(_event(action, detail, by=by))
     if not events:
         return t
     changes["history"] = t["history"] + events
@@ -352,13 +453,12 @@ def patch_ticket(ticket_id: int, patch: TicketPatch):
     return store.update(ticket_id, changes)
 
 
-@app.post("/api/tickets/{ticket_id}/ai")
-def ticket_ai(ticket_id: int, request: Request):
+def apply_ai_result(ticket_id: int, out: dict, user: dict | None = None) -> dict:
+    """Save an agent result on the ticket: team, priority, draft reply and a history entry.
+    Shared by the plain and the streaming endpoint so both change the ticket identically."""
     t = _get_or_404(ticket_id)
-    fields = (t.get("triage") or {}).get("fields") or analyse(t["masked_text"])
-    out = ask_agent(t["masked_text"], fields, request)  # 503 / 429 / 502 leave the ticket untouched
     out["draft_reply"] = clean_reply(out.get("draft_reply"))
-    changes = {"team": out["queue"], "team_source": "ai", "ai": out}
+    changes: dict[str, Any] = {"team": out["queue"], "team_source": "ai", "ai": out}
     if out.get("priority") in PRIORITIES:
         changes["priority"] = out["priority"]
     if out["draft_reply"]:
@@ -367,17 +467,99 @@ def ticket_ai(ticket_id: int, request: Request):
         changes["status"] = "needs_review"  # a person still has to accept the AI's suggestion
     reason = str(out.get("reason") or "").strip()
     detail = f"AI suggested {out['queue']}" + (f": {reason}" if reason else "")
-    ev = _event("ai_suggested", detail)
+    ev = _event("ai_suggested", detail, by=user["name"] if user else None)
     changes["history"] = t["history"] + [ev]
     changes["updated_at"] = ev["at"]
-    return store.update(ticket_id, changes)
+    return cast(dict, store.update(ticket_id, changes))
 
 
-@app.delete("/api/tickets/{ticket_id}")
+@app.post("/api/tickets/{ticket_id}/ai")
+def ticket_ai(ticket_id: int, request: Request, user: dict = as_agent):
+    t = _get_or_404(ticket_id)
+    fields = (t.get("triage") or {}).get("fields") or analyse(t["masked_text"])
+    out = ask_agent(t["masked_text"], fields, request, user)  # 503 / 429 / 502 leave the ticket untouched
+    return apply_ai_result(ticket_id, out, user)
+
+
+def _sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+@app.post("/api/tickets/{ticket_id}/ai/stream")
+def ticket_ai_stream(ticket_id: int, request: Request, user: dict = as_agent):
+    """Same as /ai, but streams the agents' work as server-sent events: thinking | step | tool | ticket | error."""
+    t = _get_or_404(ticket_id)
+    fields = (t.get("triage") or {}).get("fields") or analyse(t["masked_text"])
+    check_agent_allowed(request, user)  # 503 / 429 come back as normal JSON, before the stream starts
+
+    def events():
+        start = time.perf_counter()
+        try:
+            for ev in agent.run_agent_stream(t["masked_text"], agent_candidates(fields), QUEUES, INDEX.search):
+                if ev.get("type") != "result":
+                    yield _sse(ev.get("type", "step"), ev)
+                    continue
+                out = ev["result"]
+                out["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
+                _log_agent(out)
+                yield _sse("ticket", apply_ai_result(ticket_id, out, user))
+                return
+            raise RuntimeError("The agent finished without a result")
+        except Exception as exc:  # the ticket stays as it was
+            log.warning("llm_agent_failed %s", exc)
+            detail = exc.detail if isinstance(exc, HTTPException) else f"Agent failed: {exc}"
+            yield _sse("error", {"detail": detail})
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.delete("/api/tickets/{ticket_id}", dependencies=[as_admin])
 def delete_ticket(ticket_id: int):
     if not store.delete(ticket_id):
         raise HTTPException(404, f"Ticket {ticket_id} not found")
     return {"deleted": ticket_id}
+
+
+# --- Stats --------------------------------------------------------------------
+def _avg(xs: list[float], digits: int = 1) -> float | None:
+    return round(sum(xs) / len(xs), digits) if xs else None
+
+
+def _share(flags: list[bool]) -> float | None:
+    return round(sum(flags) / len(flags), 3) if flags else None
+
+
+@app.get("/api/stats", dependencies=[signed_in])
+def stats():
+    """Inbox numbers and how the AI team has performed, aggregated from stored tickets."""
+    rows = store.stats_rows()
+    counts = {s: sum(1 for st, _ in rows if st == s) for s in store.STATUSES}
+    total = len(rows)
+    runs = [ai for _, ai in rows if isinstance(ai, dict)]
+    lat = [float(a["latency_ms"]) for a in runs if a.get("latency_ms") is not None]
+    calls = [a["llm_calls"] for a in runs if a.get("llm_calls") is not None]
+    tokens = [a["usage"]["total_tokens"] for a in runs
+              if isinstance(a.get("usage"), dict) and a["usage"].get("total_tokens") is not None]
+    reviews = [bool(a["review"].get("approved")) for a in runs if isinstance(a.get("review"), dict)]
+    revised = [(a.get("revisions") or 0) > 0 for a in runs if "revisions" in a]
+    return {
+        "tickets": {"all": total, **counts},
+        # share of tickets that did not need a person to decide the team
+        "auto_routed_share": round(1 - counts["needs_review"] / total, 3) if total else None,
+        "ai": {"runs": len(runs), "avg_latency_ms": _avg(lat),
+               "p50_latency_ms": round(float(np.percentile(lat, 50)), 1) if lat else None,
+               "p95_latency_ms": round(float(np.percentile(lat, 95)), 1) if lat else None,
+               "avg_llm_calls": _avg(calls), "avg_tokens": round(sum(tokens) / len(tokens)) if tokens else None,
+               "approval_rate": _share(reviews), "revision_rate": _share(revised),
+               "total_tokens": sum(tokens) if tokens else None},
+    }
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    """Browsers ask for this regardless of the page's inline icon; answer quietly instead of 404."""
+    return Response(status_code=204)
 
 
 # The website. Mounted last so /api/* routes win.

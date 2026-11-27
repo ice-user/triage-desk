@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import joblib
 import numpy as np
@@ -27,7 +28,7 @@ from sklearn.model_selection import StratifiedGroupKFold, train_test_split
 
 from triage.clean import clean_export, near_duplicate_groups
 from triage.model import FIELDS, TriageModel, keyword_route
-from triage.policy import HISTORY_THRESHOLD, CONFIDENCE_THRESHOLD, route_batch
+from triage.policy import CONFIDENCE_THRESHOLD, HISTORY_THRESHOLD, route_batch
 
 SEED = 42
 THRESHOLDS = [0.0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
@@ -84,7 +85,7 @@ def evaluate_policy(model: TriageModel, train: pd.DataFrame, test: pd.DataFrame)
     """Full routing policy: history match -> confident classifier -> escalate."""
     decisions = route_batch(model, train, test["text"].tolist())
     y = test["queue"].to_numpy()
-    res = {"history_threshold": HISTORY_THRESHOLD, "confidence_threshold": CONFIDENCE_THRESHOLD, "n": len(test)}
+    res: dict[str, Any] = {"history_threshold": HISTORY_THRESHOLD, "confidence_threshold": CONFIDENCE_THRESHOLD, "n": len(test)}
     for src in ("history_match", "classifier", "escalate"):
         m = np.array([d["source"] == src for d in decisions])
         pred = np.array([d["queue"] for d in decisions])
@@ -122,7 +123,8 @@ def main(data: str, out_dir: str = "artifacts", serve_full: bool = False) -> dic
     escalated = r_test.iloc[policy.pop("_escalated_idx")]
     metrics["policy"] = policy
 
-    out = Path(out_dir); out.mkdir(exist_ok=True)
+    out = Path(out_dir)
+    out.mkdir(exist_ok=True)
     if serve_full:
         # Production: retrain on every ticket (no held-out samples left for the demo)
         model = TriageModel.fit(df["text"].tolist(), {f: df[f].tolist() for f in FIELDS})
@@ -138,10 +140,11 @@ def main(data: str, out_dir: str = "artifacts", serve_full: bool = False) -> dic
 
 def export_demo_tickets(test: pd.DataFrame, escalated: pd.DataFrame, out: Path):
     """Held-out tickets for the web app: 'load a ticket' and the live agent test."""
-    rows = lambda d: [
-        {"t": t, "q": q, "y": ty, "p": p}
-        for t, q, ty, p in zip(d["text"], d["queue"], d["type"], d["priority"])
-    ]
+    def rows(d):
+        return [
+            {"t": t, "q": q, "y": ty, "p": p}
+            for t, q, ty, p in zip(d["text"], d["queue"], d["type"], d["priority"], strict=False)
+        ]
     ex = pd.concat([g.sample(min(4, len(g)), random_state=SEED) for _, g in test.groupby("queue")])
     (out / "samples.json").write_text(json.dumps(rows(ex)))
     esc = escalated.sample(n=min(60, len(escalated)), random_state=SEED)
