@@ -3,7 +3,7 @@
 # inbox resets on every redeploy: fine for a demo. Add a disk and set DB_PATH to keep tickets.
 services:
   - type: web
-    name: servicedesk-triage-agent
+    name: triage-desk
     runtime: docker
     plan: free
     healthCheckPath: /api/health
