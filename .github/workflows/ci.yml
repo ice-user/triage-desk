@@ -1,0 +1,24 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: Train and evaluate
+        run: python -m triage.train
+      - name: Regression gate on routing quality
+        run: |
+          python - <<'EOF'
+          import json
+          m = json.load(open("artifacts/metrics.json"))
+          p = m["policy"]
+          assert p["auto_routed_accuracy"] >= 0.75, p
+          assert m["group_split"]["queue"]["model"]["accuracy"] > m["group_split"]["queue"]["keyword_rules_baseline"]["accuracy"]
+          print("quality gate passed:", p["auto_routed_share"], p["auto_routed_accuracy"])
+          EOF
+      - run: pytest -q
+      - run: docker build -t servicedesk-agent .

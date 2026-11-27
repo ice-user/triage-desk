@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Triage Desk</title>
+<meta name="description" content="Triage Desk: a support inbox that routes IT tickets to the right team, sets priority and drafts a first reply.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232563eb'/><path d='M8 11h16M8 16h11M8 21h7' stroke='white' stroke-width='3' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+<header class="topbar">
+  <button type="button" class="icon-btn menu-btn" id="menuBtn" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+  </button>
+  <a class="brand" href="#/needs_review" aria-label="Triage Desk home">
+    <span class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="28" height="28"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M8 11h16M8 16h11M8 21h7" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+    </span>
+    <span class="brand-name">Triage Desk</span>
+  </a>
+  <form class="search" role="search" id="searchForm">
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <label for="q" class="sr-only">Search tickets</label>
+    <input id="q" type="search" placeholder="Search subject, message or requester" autocomplete="off">
+    <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+  </form>
+  <div class="top-right">
+    <span class="ai-pill" id="aiPill" hidden></span>
+  </div>
+</header>
+
+<nav class="sidebar" id="sidebar" aria-label="Inbox navigation">
+  <button type="button" class="btn primary block" id="newBtn">
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+    New ticket
+  </button>
+
+  <div class="nav-group">
+    <div class="nav-title" id="viewsTitle">Views</div>
+    <ul class="nav-list" aria-labelledby="viewsTitle">
+      <li><a class="nav-item" href="#/needs_review" data-view="needs_review"><span class="dot warn" aria-hidden="true"></span><span class="nav-label">Needs review</span><span class="count" data-count="needs_review"></span></a></li>
+      <li><a class="nav-item" href="#/routed" data-view="routed"><span class="dot accent" aria-hidden="true"></span><span class="nav-label">Routed</span><span class="count" data-count="routed"></span></a></li>
+      <li><a class="nav-item" href="#/resolved" data-view="resolved"><span class="dot ok" aria-hidden="true"></span><span class="nav-label">Resolved</span><span class="count" data-count="resolved"></span></a></li>
+      <li><a class="nav-item" href="#/all" data-view="all"><span class="dot mute" aria-hidden="true"></span><span class="nav-label">All tickets</span><span class="count" data-count="all"></span></a></li>
+    </ul>
+  </div>
+
+  <div class="nav-group">
+    <div class="nav-title" id="teamsTitle">Teams</div>
+    <ul class="nav-list teams" id="teamList" aria-labelledby="teamsTitle"></ul>
+  </div>
+
+  <div class="nav-group">
+    <button type="button" class="nav-item as-btn" id="importBtn">
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="nav-label">Import CSV</span>
+    </button>
+  </div>
+
+  <div class="nav-bottom">
+    <a class="nav-item" href="#/about" data-view="about">
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span class="nav-label">About</span>
+    </a>
+  </div>
+</nav>
+<div class="scrim" id="scrim" hidden></div>
+
+<main class="main" id="main">
+  <section class="list-pane" id="listPane" aria-label="Ticket list">
+    <div class="list-head">
+      <div>
+        <h1 class="list-title" id="listTitle">Needs review</h1>
+        <p class="list-sub" id="listSub"></p>
+      </div>
+      <button type="button" class="icon-btn" id="refreshBtn" aria-label="Refresh list" title="Refresh">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+    <div class="list-body" id="listBody" aria-live="polite"></div>
+  </section>
+
+  <section class="detail-pane" id="detailPane" aria-label="Ticket detail">
+    <div class="detail-empty" id="detailEmpty">
+      <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true"><rect x="6" y="10" width="36" height="28" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 16l18 11 18-11" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+      <p>Select a ticket to see the details.</p>
+      <p class="hint">Tip: use <kbd>j</kbd> / <kbd>k</kbd> to move through the list.</p>
+    </div>
+    <div class="detail" id="detail" hidden></div>
+  </section>
+
+  <section class="about-pane" id="aboutPane" aria-label="About Triage Desk" hidden></section>
+</main>
+</div>
+
+<!-- New ticket -->
+<dialog class="modal" id="newDlg" aria-labelledby="newTitle">
+  <form method="dialog" class="modal-card" id="newForm" novalidate>
+    <div class="modal-head">
+      <h2 id="newTitle">New ticket</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="nRequester">Requester <span class="opt">optional</span></label>
+        <input id="nRequester" maxlength="200" autocomplete="off" placeholder="e.g. Priya (Finance)">
+      </div>
+      <div class="field">
+        <label for="nSubject">Subject</label>
+        <input id="nSubject" maxlength="300" autocomplete="off" placeholder="e.g. VPN keeps disconnecting">
+      </div>
+      <div class="field">
+        <label for="nBody">Message</label>
+        <textarea id="nBody" rows="7" maxlength="6000" required placeholder="Describe the problem as the customer wrote it…"></textarea>
+      </div>
+      <p class="hint">Emails, phone numbers and similar personal details are hidden before anything is analysed.</p>
+      <p class="form-error" id="newErr" role="alert" hidden></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn link" id="exampleBtn">Fill with an example</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button type="submit" class="btn primary" id="newSubmit">Create ticket</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Import CSV -->
+<dialog class="modal" id="importDlg" aria-labelledby="importTitle">
+  <form method="dialog" class="modal-card" id="importForm" novalidate>
+    <div class="modal-head">
+      <h2 id="importTitle">Import tickets from CSV</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="csvFile">CSV file</label>
+        <input id="csvFile" type="file" accept=".csv,text/csv">
+      </div>
+      <div class="format-hint">
+        <p><b>Format:</b> a header row is required. Columns <code>subject</code>, <code>body</code> and optionally <code>requester</code>, in any order. Other columns are ignored.</p>
+        <pre>subject,body,requester
+VPN keeps dropping,"Since this morning the VPN drops, every 10 min.",Priya
+Invoice question,I was charged twice for March.,</pre>
+      </div>
+      <p class="import-preview" id="importPreview" aria-live="polite"></p>
+      <p class="form-error" id="importErr" role="alert" hidden></p>
+    </div>
+    <div class="modal-foot">
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button type="submit" class="btn primary" id="importSubmit" disabled>Import</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

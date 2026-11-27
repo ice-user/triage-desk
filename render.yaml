@@ -1,0 +1,14 @@
+# One-click deploy on Render: New > Blueprint > pick this repo.
+# Tickets live in SQLite (instance/tickets.db). The free plan has no persistent disk, so the
+# inbox resets on every redeploy: fine for a demo. Add a disk and set DB_PATH to keep tickets.
+services:
+  - type: web
+    name: servicedesk-triage-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false          # Render asks for the value; it is never stored in the repo
+      - key: AGENT_LIMIT_PER_HOUR
+        value: "40"
