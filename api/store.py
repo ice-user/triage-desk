@@ -127,10 +127,18 @@ def _ticket(row) -> dict | None:
     return None if row is None else _ticket_dict(row)
 
 
+def _new_id(result) -> int:
+    """Primary key of the row an INSERT just created (always present for a single-row insert)."""
+    pk = result.inserted_primary_key
+    if pk is None:
+        raise RuntimeError("database did not return the new row's id")
+    return int(pk[0])
+
+
 def insert(ticket: dict) -> dict:
     values = {c: ticket[c] for c in _TICKET_COLUMNS if c in ticket}
     with engine().begin() as con:
-        new_id = con.execute(sa.insert(tickets).values(**values)).inserted_primary_key[0]
+        new_id = _new_id(con.execute(sa.insert(tickets).values(**values)))
         return _ticket_dict(con.execute(sa.select(tickets).where(tickets.c.id == new_id)).first())
 
 
@@ -210,9 +218,9 @@ def create_user(email: str, name: str, role: str, password_hash: str | None) -> 
             return None
         try:
             with con.begin_nested():
-                new_id = con.execute(sa.insert(users).values(
+                new_id = _new_id(con.execute(sa.insert(users).values(
                     email=email, name=name.strip(), role=role, password_hash=password_hash,
-                    created_at=now())).inserted_primary_key[0]
+                    created_at=now())))
         except sa.exc.IntegrityError:  # lost a race with another request
             return None
         return _user(con.execute(sa.select(users).where(users.c.id == new_id)).first())
